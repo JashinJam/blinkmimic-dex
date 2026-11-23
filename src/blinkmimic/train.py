@@ -161,8 +161,10 @@ if args.wm_object_state and not args.dynamic_object:
 if args.tactile_gru:
     if not args.dynamic_object or not args.wm_object_state:
         raise ValueError("--tactile_gru requires --dynamic_object --wm_object_state")
-    if args.cuda_graph or args.collect_graph or args.reset_masked or args.eprobe_share > 0 or args.wm_mirror > 0:
+    if args.cuda_graph or args.collect_graph or args.reset_masked or args.wm_mirror > 0:
         raise ValueError("--tactile_gru currently uses eager collection, resets, and evaluation")
+    if args.eprobe_graph or args.eprobe_async:
+        raise ValueError("--tactile_gru currently supports only the eager evaluation-guided sweep")
 
 import torch
 import torch.nn as nn
@@ -786,11 +788,18 @@ if EPROBE:
 @torch.no_grad()
 def eprobe_sweep_eager(n_steps, stop, fcap):
     hist = None
+    tactile_hist = None
     fail_f = torch.full((P_EP,), -1, dtype=torch.long, device=dev)
     for _ in range(n_steps):
         o = penv.observe()
         hist = o.unsqueeze(1).repeat(1, Hh, 1) if hist is None else torch.cat((hist[:, 1:], o.unsqueeze(1)), 1)
-        a = pi_avg.module(hist, motion.goal(penv.f, K))
+        if args.tactile_gru:
+            touch = penv.tactile_obs()
+            tactile_hist = touch.unsqueeze(1).repeat(1, Hh, 1) if tactile_hist is None else torch.cat((tactile_hist[:, 1:], touch.unsqueeze(1)), 1)
+            context = pi_avg.module.encode_context(torch.cat((hist, tactile_hist), -1))[0]
+        else:
+            context = None
+        a = pi_avg.module(hist, motion.goal(penv.f, K), context=context)
         alive = ~penv.done_eval.clone()
         f_now = penv.f.clone()
         out = penv.step(a)
