@@ -429,6 +429,18 @@ class TrackingSim:
             probs = (1 - self.focus_share_t) * probs + self.focus_share_t * self.focus_q
         elif self.focus_q is not None and self.focus_share > 0:
             probs = (1 - self.focus_share) * probs + self.focus_share * self.focus_q
+        # The reset sampler is the first consumer of return statistics after an episode.  Report the
+        # source tensors before multinomial turns an invalid distribution into an asynchronous CUDA
+        # assertion, which otherwise masks the actual training failure.
+        if not bool(torch.isfinite(probs).all()) or bool((probs < 0).any()) or not bool(torch.isfinite(probs.sum())) or float(probs.sum()) <= 0:
+            finite = torch.isfinite(probs)
+            raise FloatingPointError(
+                "invalid reset distribution: "
+                f"finite={bool(finite.all())} negative={bool((probs < 0).any())} "
+                f"sum={float(probs.sum())} "
+                f"bin_G_finite={bool(torch.isfinite(self.bin_G).all())} "
+                f"bin_w_avg_finite={bool(torch.isfinite(self.bin_w_avg).all())}"
+            )
         bins = torch.multinomial(probs, n, replacement=True)
         start = m.bin_start[bins]
         end = torch.minimum(start + 50, m.clip_end[m.bin_clip[bins]])  # keep >= 1 step before the clip end
