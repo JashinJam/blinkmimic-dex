@@ -41,6 +41,12 @@ def main() -> None:
     parser.add_argument("--base-manifest", type=Path, default=None)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--min-right-motion-m", type=float, default=0.05)
+    parser.add_argument(
+        "--exclude-object-id",
+        action="append",
+        default=[],
+        help="exclude records whose right-hand object has failed a separately recorded dynamic-physics check",
+    )
     args = parser.parse_args()
 
     base_path = args.base_manifest or args.data_dir / "right_hand_candidate_manifest.json"
@@ -51,6 +57,7 @@ def main() -> None:
     holdout_names = set(phase1_holdout)
     holdout_objects = {str(value) for value in base["phase1_right_object_ids_holdout"]}
     phase1_train_names = set(phase1_train)
+    excluded_object_ids = {str(value) for value in args.exclude_object_id}
 
     extras: list[dict[str, object]] = []
     for record in records:
@@ -72,6 +79,8 @@ def main() -> None:
             reasons.append("right_object_motion_below_threshold")
         if str(record["right_object_id"]) in holdout_objects:
             reasons.append("right_object_id_in_fixed_holdout")
+        if str(record["right_object_id"]) in excluded_object_ids:
+            reasons.append("excluded_dynamic_physics_object")
         record["expanded_split"] = "holdout" if clip in holdout_names else (
             "phase1_train" if clip in phase1_train_names else "excluded"
         )
@@ -123,6 +132,7 @@ def main() -> None:
             "right_object_max_displacement_min_m": args.min_right_motion_m,
             "right_wrist_approach_delta_is_not_a_filter": True,
             "fixed_holdout": phase1_holdout,
+            "excluded_dynamic_physics_object_ids": sorted(excluded_object_ids),
         },
         "phase1_train": sorted(phase1_train),
         "phase1_holdout": sorted(phase1_holdout),
@@ -150,6 +160,7 @@ def main() -> None:
                 "expanded_holdout": len(expanded_holdout),
                 "expanded_train_objects": len(set(expanded_train_objects)),
                 "excluded": excluded_count,
+                "excluded_dynamic_physics_object_ids": sorted(excluded_object_ids),
                 "output": str(args.output),
             },
             indent=2,
