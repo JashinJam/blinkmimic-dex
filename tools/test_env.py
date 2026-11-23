@@ -69,7 +69,7 @@ if args.object_mjcf:
 clip_len = int(motion.clip_len[0].item())
 start_offset = min(100, max(0, clip_len - 2))
 frames = motion.clip_start[torch.arange(args.num_envs, device=dev) % len(motion.names)] + start_offset
-steps = max(0, int(motion.clip_end[0].item()) - int(frames[0].item()))
+steps = min(150, max(0, int(motion.clip_end[0].item()) - int(frames[0].item())))
 print(f"smoke window: start_offset={start_offset} steps={steps} clip_len={clip_len}")
 env.reset(torch.arange(args.num_envs, device=dev), frames)
 env.refresh()
