@@ -61,6 +61,7 @@ EntityData.clear_state, Simulation.reset = _clear_state, _sim_reset
 
 DECIMATION = 4  # 4 physics substeps of 5 ms per 50 Hz control step
 PHYSICS_DT = CONTROL_DT / DECIMATION
+TACTILE_DIM = 6  # palm, thumb, index, middle, ring, pinky contact channels
 
 
 def _object_cfg(path: str) -> EntityCfg:
@@ -185,6 +186,22 @@ class TrackingSim:
             self.objects = []
         self.object = self.objects[0] if len(self.objects) == 1 else None
         self.dynamic_object = bool(dynamic_object)
+        # Contact channels are fixed from the compiled model.  The deployed tactile branch only
+        # observes whether each hand region touches an active object during the control step.
+        self._tactile_geom_channel = torch.full((self.sim.mj_model.ngeom,), -1, dtype=torch.long, device=device)
+        self._tactile_object_geom = torch.zeros(self.sim.mj_model.ngeom, dtype=torch.bool, device=device)
+        if self.dynamic_object:
+            finger_channels = (("palm", 0), ("thumb", 1), ("index", 2), ("middle", 3), ("ring", 4), ("pinky", 5))
+            for geom_id in range(self.sim.mj_model.ngeom):
+                name = (self.sim.mj_model.geom(geom_id).name or "").lower()
+                if name.startswith("object") and "collision_" in name:
+                    self._tactile_object_geom[geom_id] = True
+                if not name.startswith("robot/") or "collision_" not in name:
+                    continue
+                for token, channel in finger_channels:
+                    if token in name:
+                        self._tactile_geom_channel[geom_id] = channel
+                        break
         if self.objects:
             if self.dynamic_object and any(obj.is_fixed_base for obj in self.objects):
                 raise ValueError("dynamic_object requires an object MJCF with a freejoint")
@@ -368,6 +385,30 @@ class TrackingSim:
         rel_w = mv3(Rt, object_w - robot_w)
         active = torch.ones((self.N, 1), device=self.device, dtype=rel_p.dtype)
         return torch.cat((rel_p, rel_rot, rel_v, rel_w, active), -1)
+
+    def tactile_obs(self) -> torch.Tensor:
+        """Return binary object-contact channels for the current simulator state.
+
+        Contact geometry is read only for the simulation-side tactile experiment.  Object pose,
+        contact force and signed distance are not exposed to the policy.
+        """
+        touch = torch.zeros((self.N, TACTILE_DIM), dtype=torch.float32, device=self.device)
+        if not self.dynamic_object or not self.objects:
+            return touch
+        geom = self.sim.data.contact.geom
+        world = self.sim.data.contact.worldid
+        valid = torch.arange(geom.shape[0], device=self.device) < self.sim.data.nacon
+        g0, g1 = geom[:, 0].long(), geom[:, 1].long()
+        obj0 = self._tactile_object_geom[g0.clamp(0, self._tactile_object_geom.numel() - 1)]
+        obj1 = self._tactile_object_geom[g1.clamp(0, self._tactile_object_geom.numel() - 1)]
+        c0 = self._tactile_geom_channel[g0.clamp(0, self._tactile_geom_channel.numel() - 1)]
+        c1 = self._tactile_geom_channel[g1.clamp(0, self._tactile_geom_channel.numel() - 1)]
+        hand_geom = torch.where(obj0, g1, g0)
+        channel = self._tactile_geom_channel[hand_geom.clamp(0, self._tactile_geom_channel.numel() - 1)]
+        pair = (obj0 & (c1 >= 0)) | (obj1 & (c0 >= 0))
+        valid = valid & pair & (channel >= 0) & (world >= 0) & (world < self.N)
+        touch.index_put_((world[valid].long(), channel[valid]), torch.ones_like(world[valid], dtype=touch.dtype), accumulate=True)
+        return (touch > 0).float()
 
     # ------------------------------------------------------------------ reset
     def sample_frames(self, n: int, gate: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
@@ -594,6 +635,7 @@ class TrackingSim:
             self._write_reference_root(f)
         S = self.state()
         object_s = self.object_state() if self.dynamic_object else None
+        tactile = self.tactile_obs() if self.dynamic_object else None
         xi = self.xi.clone()
         a_prev = self.a_prev.clone()
         ep_step = self.ep_step.clone()
@@ -617,6 +659,7 @@ class TrackingSim:
             self.sim.forward()
         S1 = self.state()
         object_s1 = self.object_state() if self.dynamic_object else None
+        tactile1 = self.tactile_obs() if self.dynamic_object else None
         if self.objects and self.objects[0].is_mocap:
             self._write_object_pose(f1, torch.arange(self.N, device=self.device))
         r, terms = self.mdp.reward(S1, f1, a, a_prev, terms=True, object_state=object_s1)
@@ -631,6 +674,8 @@ class TrackingSim:
         if self.dynamic_object:
             out["object_s"] = object_s
             out["object_s1"] = object_s1
+            out["tactile"] = tactile
+            out["tactile1"] = tactile1
         if self.pipe.stateful:
             out["o"], out["obs_state"] = o, self.pipe.pack(o_state)
         if self.push_enabled:

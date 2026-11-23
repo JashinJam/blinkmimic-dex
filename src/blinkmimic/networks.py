@@ -233,6 +233,29 @@ class WorldModel(nn.Module):
         return robot_error
 
 
+class TactileGRU(nn.Module):
+    """Encode a short proprioceptive/tactile history and predict a privileged object state."""
+
+    def __init__(self, input_dim: int, hidden: int = 128, z_dim: int = 32, target_dim: int = 13):
+        super().__init__()
+        self.gru = nn.GRU(input_dim, hidden, batch_first=True)
+        self.to_z = nn.Sequential(nn.Linear(hidden, hidden), nn.SiLU(), nn.Linear(hidden, z_dim))
+        self.to_target = nn.Sequential(nn.Linear(hidden, hidden), nn.SiLU(), nn.Linear(hidden, target_dim))
+        # Position is in metres while the remaining object-state components are dimensionless or velocities.
+        scale = torch.tensor([0.1] * 3 + [1.0] * (target_dim - 3), dtype=torch.float32)
+        self.register_buffer("target_scale", scale)
+
+    def forward(self, history: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        _, h = self.gru(history)
+        h = h[-1]
+        z = torch.tanh(run_mlp(self.to_z, h))
+        target = run_mlp(self.to_target, h)
+        return z, target
+
+    def target_normalized(self, target: torch.Tensor) -> torch.Tensor:
+        return target / self.target_scale
+
+
 class Policy(nn.Module):
     """a = dec(enc(g), o_{t-9:t}); deterministic, latent z in R^32 bounded by tanh.
 
@@ -242,33 +265,56 @@ class Policy(nn.Module):
     The network learns the correction to tracking the reference with the PD controller."""
 
     def __init__(self, obs_dim: int, goal_dim: int, act_dim: int, hist: int = 10, z_dim: int = 32,
-                 enc_hidden=(2048, 1024, 512, 256), dec_hidden=(2048, 1024, 512, 256), ref_skip=None):  # fmt: skip
+                 enc_hidden=(2048, 1024, 512, 256), dec_hidden=(2048, 1024, 512, 256), ref_skip=None,
+                 context_dim: int = 0, context_input_dim: int = 0, context_hidden: int = 128,
+                 context_z_dim: int = 32, context_target_dim: int = 13):  # fmt: skip
         super().__init__()
         self.hist = hist
+        self.context_dim = int(context_dim)
+        if self.context_dim:
+            if context_input_dim <= 0:
+                raise ValueError("context_input_dim is required when context_dim is enabled")
+            if self.context_dim != context_z_dim:
+                raise ValueError("context_dim must equal context_z_dim")
+            self.tactile_encoder = TactileGRU(context_input_dim, context_hidden, context_z_dim, context_target_dim)
+        else:
+            self.tactile_encoder = None
         self.ref_off = None
         if ref_skip is not None:
             self.ref_off = ref_skip[0]
             self.register_buffer("ref_q0", torch.tensor(ref_skip[1], dtype=torch.float32))
             self.register_buffer("ref_alpha", torch.tensor(ref_skip[2], dtype=torch.float32))
         self.enc = mlp(goal_dim, list(enc_hidden), z_dim)
-        self.dec = mlp(z_dim + obs_dim * hist, list(dec_hidden), act_dim)
+        self.dec = mlp(z_dim + obs_dim * hist + self.context_dim, list(dec_hidden), act_dim)
         with torch.no_grad():
             self.dec[-1].weight.mul_(0.01)
             self.dec[-1].bias.zero_()
         self.obs_norm = RunningNorm(obs_dim)
         self.goal_norm = RunningNorm(goal_dim)
 
-    def forward(self, obs_hist: torch.Tensor, goal: torch.Tensor, z: torch.Tensor | None = None) -> torch.Tensor:
+    def forward(self, obs_hist: torch.Tensor, goal: torch.Tensor, z: torch.Tensor | None = None,
+                context: torch.Tensor | None = None) -> torch.Tensor:
         """obs_hist: (B, hist, obs_dim) noisy observations, newest last. ``z`` (optional) is
         ``encode(goal)`` computed beforehand."""
         o = self.obs_norm(obs_hist).flatten(-2)
         if z is None:
             z = self.encode(goal)
-        a = run_mlp(self.dec, torch.cat((z, o), -1))
+        if self.context_dim:
+            if context is None:
+                raise ValueError("context is required for a tactile policy")
+            x = torch.cat((z, o, context), -1)
+        else:
+            x = torch.cat((z, o), -1)
+        a = run_mlp(self.dec, x)
         if self.ref_off is not None:
             q_ref = goal[..., self.ref_off : self.ref_off + a.shape[-1]]
             a = a + (q_ref - self.ref_q0) / self.ref_alpha
         return a
+
+    def encode_context(self, history: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.tactile_encoder is None:
+            raise ValueError("this policy has no tactile context encoder")
+        return self.tactile_encoder(history)
 
     def encode(self, goal: torch.Tensor) -> torch.Tensor:
         """Motion latent z from the goal features (reference only, independent of the robot state)."""

@@ -8,7 +8,7 @@ from .mdp import state_dim
 
 
 def fields(num_j: int, xi_dim: int, obs_dim: int | None = None, obs_state_dim: int | None = None,
-           object_state_dim: int = 0) -> dict:
+           object_state_dim: int = 0, tactile_dim: int = 0) -> dict:
     out = {
         "s": (state_dim(num_j), torch.float32),
         "s1": (state_dim(num_j), torch.float32),
@@ -27,14 +27,17 @@ def fields(num_j: int, xi_dim: int, obs_dim: int | None = None, obs_state_dim: i
     if object_state_dim:
         out["object_s"] = (object_state_dim, torch.float32)
         out["object_s1"] = (object_state_dim, torch.float32)
+    if tactile_dim:
+        out["tactile"] = (tactile_dim, torch.float32)
+        out["tactile1"] = (tactile_dim, torch.float32)
     return out
 
 
 class ReplayBuffer:
     def __init__(self, T: int, N: int, device: str, num_j: int, xi_dim: int, obs_dim: int | None = None,
-                 obs_state_dim: int | None = None, object_state_dim: int = 0):  # fmt: skip
+                 obs_state_dim: int | None = None, object_state_dim: int = 0, tactile_dim: int = 0):  # fmt: skip
         self.T, self.N, self.device = T, N, device
-        self.fields = fields(num_j, xi_dim, obs_dim, obs_state_dim, object_state_dim)
+        self.fields = fields(num_j, xi_dim, obs_dim, obs_state_dim, object_state_dim, tactile_dim)
         self.data = {}
         for k, (shape, dt) in self.fields.items():
             shp = (T, N) + ((shape,) if isinstance(shape, int) else shape)
@@ -96,6 +99,8 @@ class ReplayBuffer:
         keys = ("s", "s1", "a", "a_prev", "xi", "cut")
         if "object_s" in self.data:
             keys += ("object_s", "object_s1")
+        if "tactile" in self.data:
+            keys += ("tactile", "tactile1")
         out = {key: self.data[key][rows, e] for key in keys}
         # transition j is valid if the state stayed continuous (no episode end, no push) after 0..j-1
         d = out["cut"].float()
@@ -122,7 +127,11 @@ class ReplayBuffer:
         keys = ("s", "a_prev", "xi", "f")
         if "object_s" in self.data:
             keys += ("object_s",)
+        if "tactile" in self.data:
+            keys += ("tactile",)
         start = {k: self.data[k][row, env] for k in keys + (("obs_state",) if stateful else ())}
         hist_keys = ("s", "a_prev", "xi", "f")
         hist_d = {k: self.data[k][hrows, henv] for k in hist_keys + (("o",) if stateful else ())}
+        if "tactile" in self.data:
+            hist_d["tactile"] = self.data["tactile"][hrows, henv]
         return start, hist_d

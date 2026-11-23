@@ -135,6 +135,11 @@ parser.add_argument("--dynamic_object", action="store_true",
                     help="use a free-root collidable object and leave it to physics after reset")
 parser.add_argument("--wm_object_state", action="store_true",
                     help="give the training world model and critic a privileged dynamic-object state slot; the Actor remains object-blind")
+parser.add_argument("--tactile_gru", action="store_true",
+                    help="encode a short six-channel simulation tactile history and train it with a privileged object-state auxiliary target")
+parser.add_argument("--tactile_hidden", type=int, default=128)
+parser.add_argument("--tactile_z_dim", type=int, default=32)
+parser.add_argument("--tactile_aux_weight", type=float, default=1.0)
 parser.add_argument("--object_rel_reward", type=float, default=0.0,
                     help="dense hand-object relative-position reward weight used only during training")
 parser.add_argument("--object_rel_std", type=float, default=0.05,
@@ -153,13 +158,18 @@ if args.dynamic_object and args.object_rel_reward and not args.wm_object_state:
     raise ValueError("--object_rel_reward currently compares against the recorded object reference; leave it at 0 for dynamic runs")
 if args.wm_object_state and not args.dynamic_object:
     raise ValueError("--wm_object_state requires --dynamic_object")
+if args.tactile_gru:
+    if not args.dynamic_object or not args.wm_object_state:
+        raise ValueError("--tactile_gru requires --dynamic_object --wm_object_state")
+    if args.cuda_graph or args.collect_graph or args.reset_masked or args.eprobe_share > 0 or args.wm_mirror > 0:
+        raise ValueError("--tactile_gru currently uses eager collection, resets, and evaluation")
 
 import torch
 import torch.nn as nn
 
 from blinkmimic.buffer import ReplayBuffer
 from blinkmimic.dr import XiLayout
-from blinkmimic.env import PHYSICS_DT, TrackingSim, make_sim, resolve_object_mjcfs
+from blinkmimic.env import PHYSICS_DT, TACTILE_DIM, TrackingSim, make_sim, resolve_object_mjcfs
 from blinkmimic.kinematics import Kinematics
 from blinkmimic.mdp import MDP, RewardCfg, inv_dim, unflatten_state
 from blinkmimic.motion import CONTROL_DT, MotionLib
@@ -195,6 +205,7 @@ pipe = ObsPipeline(robot, mdp, layout, dev, PHYSICS_DT)
 K, Hh, HZ = args.goal_frames, args.hist, args.horizon
 GOAL_DIM = motion.goal_dim(K)
 OBJECT_STATE_DIM = 13 if args.wm_object_state else 0
+TACTILE_OBS_DIM = TACTILE_DIM if args.tactile_gru else 0
 if OBJECT_STATE_DIM:
     mdp.critic_extra += OBJECT_STATE_DIM
 CRITIC_IN = inv_dim(J) + mdp.critic_extra + GOAL_DIM
@@ -206,6 +217,10 @@ rotations.ELEMENTWISE = args.fused_rot
 wm = WorldModel(J, layout.dim, use_prev_action=robot.has_action_delay, hidden=widths(args.wm_hidden),
                 structured=args.wm_structured, dt=CONTROL_DT, object_state_dim=OBJECT_STATE_DIM).to(dev)  # fmt: skip
 pi = Policy(mdp.obs_dim, GOAL_DIM, J, hist=Hh, enc_hidden=widths(args.enc_hidden), dec_hidden=widths(args.dec_hidden),
+            context_dim=args.tactile_z_dim if args.tactile_gru else 0,
+            context_input_dim=mdp.obs_dim + TACTILE_OBS_DIM if args.tactile_gru else 0,
+            context_hidden=args.tactile_hidden, context_z_dim=args.tactile_z_dim,
+            context_target_dim=OBJECT_STATE_DIM if OBJECT_STATE_DIM else 13,
             **policy_kwargs(vars(args), robot)).to(dev)
 critic = Critic(CRITIC_IN).to(dev)
 GRAPH = args.cuda_graph
@@ -313,8 +328,8 @@ def _wm_err(S_hat, O_hat, s1, O1, mask):
     return (e * mask).sum() / s1.shape[0], e[:, -1]
 
 
-def _imag_step(S, O, o_hist, a_prev, f, xi, xi_n, g):
-    a = pi(o_hist, g)
+def _imag_step(S, O, o_hist, a_prev, f, xi, xi_n, g, context=None):
+    a = pi(o_hist, g, context=context)
     if OBJECT_STATE_DIM:
         S1, O1 = wm.step(S, a, a_prev, xi_n, O)
     else:
@@ -325,9 +340,9 @@ def _imag_step(S, O, o_hist, a_prev, f, xi, xi_n, g):
     return S1, O1, a, o_hist, f1, motion.goal(f1, K)
 
 
-def _imag_step_sensed(S, O, o_hist, a_prev, f, xi, xi_n, g, st):
+def _imag_step_sensed(S, O, o_hist, a_prev, f, xi, xi_n, g, st, context=None):
     """Imagination step with the robot's stateful signal chain (filters, delay) at the control rate."""
-    a = pi(o_hist, g)
+    a = pi(o_hist, g, context=context)
     if OBJECT_STATE_DIM:
         S1, O1 = wm.step(S, a, a_prev, xi_n, O)
     else:
@@ -492,6 +507,12 @@ def policy_update():
         with torch.no_grad():
             o_hist = mdp.obs(unflatten_state(h["s"]), h["a_prev"], h["xi"], h["f"])
         o_hist = mdp.add_noise(o_hist)
+    context = None
+    aux_loss = torch.zeros((), device=dev)
+    if args.tactile_gru:
+        context, aux_pred = pi.encode_context(torch.cat((o_hist, h["tactile"]), -1))
+        aux_target = pi.tactile_encoder.target_normalized(s["object_s"])
+        aux_loss = ((aux_pred - aux_target) ** 2).mean()
     set_requires_grad(wm, False)
     set_requires_grad(critic, False)
     B = args.pi_batch
@@ -502,9 +523,9 @@ def policy_update():
     for t in range(HZ):
         Aps.append(a_prev)
         if pipe.stateful:
-            S, O, a_prev, o_hist, f, g, st = imag_step_sensed(S, O, o_hist, a_prev, f, xi, xi_n, g, st)
+            S, O, a_prev, o_hist, f, g, st = imag_step_sensed(S, O, o_hist, a_prev, f, xi, xi_n, g, st, context)
         else:
-            S, O, a_prev, o_hist, f, g = imag_step(S, O, o_hist, a_prev, f, xi, xi_n, g)
+            S, O, a_prev, o_hist, f, g = imag_step(S, O, o_hist, a_prev, f, xi, xi_n, g, context)
         Ss.append(S), Os.append(O), As.append(a_prev), Fs.append(f), Gs.append(g)
     flat = lambda xs: torch.stack(xs).flatten(0, 1)  # noqa: E731  (H*B, ...)
     S_all = tuple(flat([St[i] for St in Ss]) for i in range(6))
@@ -517,7 +538,7 @@ def policy_update():
     J, c_t, c = actor_objective(r, d, v_boot, args.gamma, loop_cumprod=GRAPH)
     r_sum = (c_t * r).detach().sum(0)
     rews, dones = r.detach(), d.detach()
-    loss = -J.mean()
+    loss = -J.mean() + args.tactile_aux_weight * aux_loss
     opt_pi.zero_grad(set_to_none=True)
     loss.backward()
     gn = nn.utils.clip_grad_norm_(pi.parameters(), 1.0)
@@ -575,7 +596,7 @@ def policy_update():
             v_loss.backward()
             nn.utils.clip_grad_norm_(critic.parameters(), 1.0)
             opt_v.step()
-    return loss.detach(), v_loss.detach(), (r_sum / HZ / 0.1).mean(), gn.detach(), c.mean().detach()
+    return loss.detach(), v_loss.detach(), (r_sum / HZ / 0.1).mean(), gn.detach(), c.mean().detach(), aux_loss.detach()
 
 
 # ------------------------------------------------------------------------------------------------
@@ -594,8 +615,9 @@ if INIT_BINS is not None:  # --resume: the checkpoint's reset-sampler statistics
     env.bin_G.copy_(INIT_BINS["bin_G"]), env.bin_fail.copy_(INIT_BINS["bin_fail"]), env.bin_w_avg.copy_(INIT_BINS["bin_w_avg"])
 buffer = ReplayBuffer(args.buffer_steps, args.num_envs, dev, J, layout.dim,
                       mdp.obs_dim if pipe.stateful else None, pipe.state_dim if pipe.stateful else None,
-                      OBJECT_STATE_DIM)  # fmt: skip
+                      OBJECT_STATE_DIM, TACTILE_OBS_DIM)  # fmt: skip
 obs_hist = torch.zeros(args.num_envs, Hh, mdp.obs_dim, device=dev)
+tactile_hist = torch.zeros(args.num_envs, Hh, TACTILE_DIM, device=dev) if args.tactile_gru else None
 
 
 CG = {"calls": 0}  # --collect_graph: static tensors and the graph
@@ -679,7 +701,7 @@ def collect_graphed_step():
 
 @torch.no_grad()
 def collect(n_steps: int, stats: dict):
-    global obs_hist, sim_steps
+    global obs_hist, tactile_hist, sim_steps
     if args.collect_graph:
         for _ in range(n_steps):
             core = collect_graphed_step()
@@ -698,12 +720,17 @@ def collect(n_steps: int, stats: dict):
         return
     for _ in range(n_steps):
         o = env.observe()
+        touch = env.tactile_obs() if args.tactile_gru else None
         fresh = env.ep_step == 0
         obs_hist = torch.where(fresh[:, None, None], o.unsqueeze(1).expand_as(obs_hist), torch.cat((obs_hist[:, 1:], o.unsqueeze(1)), 1))
+        if args.tactile_gru:
+            tactile_hist = torch.where(fresh[:, None, None], touch.unsqueeze(1).expand_as(tactile_hist),
+                                       torch.cat((tactile_hist[:, 1:], touch.unsqueeze(1)), 1))
         g = motion.goal(env.f, K)
         pi.obs_norm.update(o)
         pi.goal_norm.update(g)
-        a = pi(obs_hist, g)
+        context = pi.encode_context(torch.cat((obs_hist, tactile_hist), -1))[0] if args.tactile_gru else None
+        a = pi(obs_hist, g, context=context)
         a = torch.clamp(a + args.action_noise * torch.randn_like(a), -20, 20)
         out = env.step(a)
         buffer.add(out)
@@ -927,7 +954,7 @@ log_path = os.path.join(args.log_dir, "train_log.csv")
 log_f = open(log_path, "a")
 if start_it == 0:
     log_f.write("iteration,wall_h,sim_steps,wm_loss,wm_err8,pi_loss,v_loss,imag_rew,pi_gradnorm,imag_survival,sim_rew,ep_len,ep_ret_norm,term_frac,it_per_s,lr"
-                ",pi_lr,pi_mult,nonfinite\n")  # fmt: skip
+                ",pi_lr,pi_mult,nonfinite" + (",tactile_aux_loss" if args.tactile_gru else "") + "\n")  # fmt: skip
     log_f.flush()
 LOG_EXTRA = "pi_lr" in open(log_path).readline()  # lr = base LR; pi_lr = policy LR (x pi_mult)
 # --ckpt_light: one background writer; a failed write is re-raised in the training loop (or at the end), at most 2 queued
@@ -948,7 +975,7 @@ t_start = time.time() - wall_offset
 next_ckpt_s = wall_offset + args.ckpt_minutes * 60
 t_log = time.time()
 step_acc = 0.0
-agg = {"wm": [], "wm8": [], "pi": [], "v": [], "ir": [], "gn": [], "surv": []}
+agg = {"wm": [], "wm8": [], "pi": [], "v": [], "ir": [], "gn": [], "surv": [], "aux": []}
 # first iteration with a policy update (after --wm_only_iters); a resumed run is past it
 POLICY_START = args.wm_only_iters if (start_it > 0 or args.wm_only_iters == 0) else None
 DECAY_AT = [None]  # --lr_decay_ret: iteration of the trigger
@@ -993,10 +1020,10 @@ for it in range(start_it, args.iterations):
         open(os.path.join(args.log_dir, "policy_start.txt"), "w").write(f"{POLICY_START}\n")
     if POLICY_START is not None and it >= POLICY_START:
         n_avg0 = int(pi_avg.n_averaged) if pi_avg is not None else 0
-        pl, vl, ir, gn, surv = policy_update_g()
+        pl, vl, ir, gn, surv, aux = policy_update_g()
         if GRAPH and pi_avg is not None and int(pi_avg.n_averaged) == n_avg0:
             pi_avg.n_averaged += 1  # ema_update (and a graph replay) does not advance the host-side counter
-        agg["pi"].append(pl), agg["v"].append(vl), agg["ir"].append(ir), agg["gn"].append(gn), agg["surv"].append(surv)
+        agg["pi"].append(pl), agg["v"].append(vl), agg["ir"].append(ir), agg["gn"].append(gn), agg["surv"].append(surv), agg["aux"].append(aux)
     if (it + 1) % args.log_every == 0:
         mean = lambda x: float(sum(float(v) for v in x) / max(len(x), 1))  # noqa: E731
         mean_nn = lambda x: mean([v for v in (float(v) for v in x) if v == v])  # noqa: E731  (--reset_masked: NaN = no end)
@@ -1007,6 +1034,8 @@ for it in range(start_it, args.iterations):
         row = [it + 1, wall_h, sim_steps, mean(agg["wm"]), mean(agg["wm8"]), mean(agg["pi"]), mean(agg["v"]), mean(agg["ir"]),
                mean(agg["gn"]), mean(agg["surv"]), mean(stats["r"]), mean_nn(stats["ep_len"]), mean_nn(stats["ep_ret"]), term_frac, ips, lr]  # fmt: skip
         extra = [lr * pi_mult, float(pi_mult), int(NONFINITE)] if LOG_EXTRA else []
+        if args.tactile_gru:
+            extra.append(mean(agg["aux"]))
         log_f.write(",".join(f"{x:.6g}" if isinstance(x, float) else str(x) for x in row + extra) + "\n")
         deadline = args.lr_decay_by > 0 and it + 1 >= args.lr_decay_by
         if args.lr_decay_ret > 0 and DECAY_AT[0] is None and (row[12] >= args.lr_decay_ret or deadline):
@@ -1014,7 +1043,8 @@ for it in range(start_it, args.iterations):
             why = f"training return {row[12]:.3f} >= {args.lr_decay_ret}" if row[12] >= args.lr_decay_ret else f"deadline --lr_decay_by {args.lr_decay_by}"
             print(f"--lr_decay_ret: {why} at it {it + 1}: policy LR x{args.pi_lr_mult} -> x1 over {args.lr_decay_len} its", flush=True)
         log_f.flush()
-        print(f"it {it + 1} | {wall_h:.3f} h | wm {row[3]:.4f} e8 {row[4]:.4f} | pi {row[5]:.3f} v {row[6]:.4f} imag_r {row[7]:.3f} surv {row[9]:.3f} "
+        aux_text = f" aux {mean(agg['aux']):.4f}" if args.tactile_gru else ""
+        print(f"it {it + 1} | {wall_h:.3f} h | wm {row[3]:.4f} e8 {row[4]:.4f} | pi {row[5]:.3f} v {row[6]:.4f} imag_r {row[7]:.3f} surv {row[9]:.3f}{aux_text} "
               f"| sim_r {row[10]:.3f} ep_len {row[11]:.1f} ep_ret {row[12]:.3f} term {term_frac:.2f} | {ips:.2f} it/s", flush=True)  # fmt: skip
         stats = {k: [] for k in stats}
         agg = {k: [] for k in agg}

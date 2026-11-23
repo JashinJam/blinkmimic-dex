@@ -53,7 +53,7 @@ import torch
 
 import blinkmimic.networks as networks
 from blinkmimic.dr import XiLayout
-from blinkmimic.env import TrackingSim, make_sim, resolve_object_mjcfs
+from blinkmimic.env import TACTILE_DIM, TrackingSim, make_sim, resolve_object_mjcfs
 from blinkmimic.kinematics import Kinematics
 from blinkmimic.mdp import MAX_STEP_REWARD, MDP
 from blinkmimic.motion import MotionLib
@@ -107,10 +107,17 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
     a_ = ck["args"]
     motion.set_causal_goal(a_.get("causal_goal", False))
     K, Hh = a_["goal_frames"], a_["hist"]
+    tactile = bool(a_.get("tactile_gru", False))
+    tactile_z_dim = int(a_.get("tactile_z_dim", 32))
+    tactile_hidden = int(a_.get("tactile_hidden", 128))
     networks.AMP_DTYPE = torch.bfloat16 if a_.get("amp", "none") == "bf16" else None
     widths = lambda key, default: tuple(int(x) for x in a_.get(key, default).split(","))  # noqa: E731
     pi = Policy(mdp.obs_dim, motion.goal_dim(K), robot.num_joints, hist=Hh, enc_hidden=widths("enc_hidden", "2048,1024,512,256"),
-                dec_hidden=widths("dec_hidden", "2048,1024,512,256"), **policy_kwargs(a_, robot)).to(dev)  # fmt: skip
+                dec_hidden=widths("dec_hidden", "2048,1024,512,256"),
+                context_dim=tactile_z_dim if tactile else 0,
+                context_input_dim=mdp.obs_dim + TACTILE_DIM if tactile else 0,
+                context_hidden=tactile_hidden, context_z_dim=tactile_z_dim,
+                context_target_dim=13, **policy_kwargs(a_, robot)).to(dev)  # fmt: skip
     pi.load_state_dict(ck["pi"])
     pi.eval()
     ids = torch.arange(N, device=dev)
@@ -121,12 +128,19 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
     ret = torch.zeros(N, device=dev)
     steps = torch.zeros(N, device=dev)
     hist = None
+    tactile_hist = None
     traj = {"root_p": [], "root_quat": [], "q": [], "f": [], "alive": []}
     while not bool(env.done_eval.all()):
         S = env.state()
         o = env.observe()
         hist = o.unsqueeze(1).repeat(1, Hh, 1) if hist is None else torch.cat((hist[:, 1:], o.unsqueeze(1)), 1)
-        a = pi(hist, motion.goal(env.f, K))
+        if tactile:
+            touch = env.tactile_obs()
+            tactile_hist = touch.unsqueeze(1).repeat(1, Hh, 1) if tactile_hist is None else torch.cat((tactile_hist[:, 1:], touch.unsqueeze(1)), 1)
+            context = pi.encode_context(torch.cat((hist, tactile_hist), -1))[0]
+        else:
+            context = None
+        a = pi(hist, motion.goal(env.f, K), context=context)
         alive = ~env.done_eval.clone()
         if record:
             from blinkmimic.rotations import mat_to_quat
