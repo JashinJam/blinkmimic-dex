@@ -39,7 +39,11 @@ def main() -> None:
     ixx, ixy, ixz = (_float(inertia, n) for n in ("ixx", "ixy", "ixz"))
     iyy, iyz, izz = (_float(inertia, n) for n in ("iyy", "iyz", "izz"))
     mesh_dir = args.urdf.parent.parent
-    if not (mesh_dir / "visual.obj").exists() or not (mesh_dir / "convex/0.obj").exists() or not (mesh_dir / "convex/1.obj").exists():
+    convex_meshes = sorted(
+        (mesh_dir / "convex").glob("*.obj"),
+        key=lambda path: (int(path.stem) if path.stem.isdigit() else path.stem),
+    )
+    if not (mesh_dir / "visual.obj").exists() or not convex_meshes:
         raise FileNotFoundError(f"{args.urdf}: expected visual.obj and convex meshes under {mesh_dir}")
 
     if args.dynamic:
@@ -59,16 +63,14 @@ def main() -> None:
   </default>
   <asset>
     <mesh name="object_visual" file="visual.obj" />
-    <mesh name="object_collision_0" file="convex/0.obj" />
-    <mesh name="object_collision_1" file="convex/1.obj" />
+    {''.join(f'<mesh name="object_collision_{index}" file="convex/{mesh.name}" />' for index, mesh in enumerate(convex_meshes))}
   </asset>
   <worldbody>
     <body name="object_{args.object_id}" pos="0 0 0" quat="1 0 0 0">
       {freejoint}
       <inertial pos="{xyz}" mass="{mass:.9g}" fullinertia="{ixx:.9g} {iyy:.9g} {izz:.9g} {ixy:.9g} {ixz:.9g} {iyz:.9g}" />
       <geom name="object_visual" type="mesh" mesh="object_visual" contype="0" conaffinity="0" density="0" rgba="0.75 0.70 0.60 1" />
-      <geom name="object_collision_0" type="mesh" mesh="object_collision_0" {collision} density="0" />
-      <geom name="object_collision_1" type="mesh" mesh="object_collision_1" {collision} density="0" />
+      {''.join(f'<geom name="object_collision_{index}" type="mesh" mesh="object_collision_{index}" {collision} density="0" />' for index, _ in enumerate(convex_meshes))}
     </body>
   </worldbody>
 </mujoco>
@@ -82,6 +84,7 @@ def main() -> None:
         "mesh_dir": str(mesh_dir),
         "mass_kg": mass,
         "inertia_urdf": {"ixx": ixx, "ixy": ixy, "ixz": ixz, "iyy": iyy, "iyz": iyz, "izz": izz},
+        "collision_meshes": [mesh.name for mesh in convex_meshes],
         "mode": "dynamic_free_root" if args.dynamic else "fixed_base_mocap_reference",
         "collision_enabled": bool(args.dynamic),
     }, indent=2, sort_keys=True) + "\n")

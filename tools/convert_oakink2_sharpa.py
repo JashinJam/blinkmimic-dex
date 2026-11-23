@@ -272,6 +272,23 @@ def main() -> None:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--xml", type=Path, default=Path("assets/sharpa/source/right.xml"))
     parser.add_argument("--clips", nargs="*", default=None)
+    parser.add_argument(
+        "--train-clips",
+        nargs="*",
+        default=None,
+        help="explicit training clip stems for the manifest, without changing conversion",
+    )
+    parser.add_argument(
+        "--holdout-clips",
+        nargs="*",
+        default=None,
+        help="explicit holdout clip stems for the manifest, without changing conversion",
+    )
+    parser.add_argument(
+        "--source-name",
+        default="OakInk2-derived right-hand clips already present on the server",
+        help="provenance label written to dataset_manifest.json",
+    )
     args = parser.parse_args()
     paths = sorted(args.input_dir.glob("*.npz"))
     if args.clips:
@@ -283,17 +300,38 @@ def main() -> None:
     rows = []
     for path in paths:
         rows.append(convert_one(path, args.output_dir / f"{path.stem}.npz", mapper))
-    train = [row["clip"] for row in rows if "5a5d66e7a358b59c9fee" in str(row["clip"])]
-    holdout = [row["clip"] for row in rows if "ce2f09a1ccbe225a69aa" in str(row["clip"])]
-    if len(train) != 3 or len(holdout) != 1:
-        raise ValueError(f"expected 3 train clips from one sequence and 1 holdout clip from the other, got {len(train)} and {len(holdout)}")
+    available = {str(row["clip"]) for row in rows}
+    explicit_split = args.train_clips is not None or args.holdout_clips is not None
+    if explicit_split:
+        train = sorted(set(args.train_clips or []))
+        holdout = sorted(set(args.holdout_clips or []))
+        overlap = set(train) & set(holdout)
+        unknown = (set(train) | set(holdout)) - available
+        if overlap or unknown:
+            raise ValueError(f"invalid explicit split: overlap={sorted(overlap)}, unknown={sorted(unknown)}")
+        split_policy = "explicit_clip_lists"
+    else:
+        legacy_train = [row["clip"] for row in rows if "5a5d66e7a358b59c9fee" in str(row["clip"])]
+        legacy_holdout = [row["clip"] for row in rows if "ce2f09a1ccbe225a69aa" in str(row["clip"])]
+        if len(legacy_train) == 3 and len(legacy_holdout) == 1 and len(rows) == 4:
+            train, holdout = sorted(legacy_train), sorted(legacy_holdout)
+            split_policy = "legacy_s20005_sequence_split"
+        else:
+            train, holdout = [], []
+            split_policy = "unassigned_all_clips"
+    assigned = set(train) | set(holdout)
+    unassigned = sorted(available - assigned)
+    object_ids = sorted({str(row["object_id"]) for row in rows})
     manifest = {
         "format_version": 1,
         "robot": "sharpa_right",
-        "source": "OakInk2-derived right-hand clips already present on the server",
-        "object_id": "S20005",
+        "source": args.source_name,
+        "object_id": object_ids[0] if len(object_ids) == 1 else None,
+        "object_ids": object_ids,
         "train": sorted(train),
         "holdout": sorted(holdout),
+        "unassigned": unassigned,
+        "split_policy": split_policy,
         "clips": rows,
         "actor_command_fields": ["human_wrist_pos", "human_wrist_rot", "human_mano_joints"],
         "privileged_fields": ["object_pos", "object_quat_wxyz", "object_pose"],
