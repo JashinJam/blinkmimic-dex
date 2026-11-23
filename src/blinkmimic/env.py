@@ -709,6 +709,16 @@ class TrackingSim:
             T = self.ep_step[ids].float()
             boot = torch.where(term[ids], 0.0, (self.gamma**T) * (self.ep_ret[ids] / T) / (1 - self.gamma))
             G = self.ep_disc_ret[ids] + boot
+            if not bool(torch.isfinite(G).all()):
+                bad = ~torch.isfinite(G)
+                raise FloatingPointError(
+                    "invalid episode return before reset statistics: "
+                    f"bad={int(bad.sum())}/{len(G)} "
+                    f"term_finite={bool(torch.isfinite(term[ids].float()).all())} "
+                    f"ep_ret_finite={bool(torch.isfinite(self.ep_ret[ids]).all())} "
+                    f"ep_disc_ret_finite={bool(torch.isfinite(self.ep_disc_ret[ids]).all())} "
+                    f"reward_finite={bool(torch.isfinite(out['r'][ids]).all())}"
+                )
             b = self.start_bin[ids]
             if self.bin_fix:
                 self.bin_G.copy_(_bin_ema(self.bin_G, b, G, 0.8))
