@@ -85,7 +85,7 @@ def main() -> int:
                 "object_id": object_id,
                 "returncode": completed.returncode,
                 "elapsed_s": round(elapsed, 3),
-                "log": str(log_path),
+                "log": str(log_path.relative_to(args.output_dir)),
             })
             print(f"{split} {clip}: exit={completed.returncode} elapsed={elapsed:.1f}s", flush=True)
 
