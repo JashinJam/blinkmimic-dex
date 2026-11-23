@@ -12,6 +12,7 @@ import torch
 import mujoco
 import mujoco_warp as mjwarp
 import warp as wp
+from pathlib import Path
 from mjlab.entity.data import EntityData
 from mjlab.entity import EntityCfg
 from mjlab.utils.lab_api.math import quat_apply_inverse
@@ -69,10 +70,29 @@ def _object_cfg(path: str) -> EntityCfg:
     )
 
 
+def resolve_object_mjcfs(object_mjcf_dir: str | None, clip_object_ids: list[str | None],
+                         dynamic_object: bool) -> dict[str, str] | None:
+    """Resolve one object MJCF per object identity found in the motion clips."""
+    if object_mjcf_dir is None:
+        return None
+    ids = sorted({x for x in clip_object_ids if x is not None})
+    if not ids:
+        raise ValueError("--object_mjcf_dir requires scalar object_id metadata in every motion clip")
+    filename = "blinkmimic_dynamic.xml" if dynamic_object else "blinkmimic_reference.xml"
+    root = Path(object_mjcf_dir)
+    out = {object_id: str(root / object_id / ".isaac_usd" / filename) for object_id in ids}
+    missing = [path for path in out.values() if not Path(path).is_file()]
+    if missing:
+        raise FileNotFoundError(f"missing object MJCF files: {missing}")
+    return out
+
+
 def make_scene_cfg(robot: RobotSpec, num_envs: int, object_mjcf: str | None = None,
-                   dynamic_object: bool = False) -> SceneCfg:
-    if dynamic_object and object_mjcf is None:
-        raise ValueError("dynamic_object requires object_mjcf")
+                   dynamic_object: bool = False, object_mjcfs: dict[str, str] | None = None) -> SceneCfg:
+    if object_mjcf is not None and object_mjcfs is not None:
+        raise ValueError("pass either object_mjcf or object_mjcfs, not both")
+    if dynamic_object and object_mjcf is None and object_mjcfs is None:
+        raise ValueError("dynamic_object requires an object MJCF")
     robot_cfg = robot.robot_cfg()
     if dynamic_object:
         # The Sharpa source keeps all collision geoms disabled for the tracking baseline.  For
@@ -90,6 +110,9 @@ def make_scene_cfg(robot: RobotSpec, num_envs: int, object_mjcf: str | None = No
     entities = {"robot": robot_cfg}
     if object_mjcf is not None:
         entities["object"] = _object_cfg(object_mjcf)
+    if object_mjcfs is not None:
+        for i, path in enumerate(object_mjcfs.values()):
+            entities[f"object_{i}"] = _object_cfg(path)
     return SceneCfg(
         num_envs=num_envs,
         env_spacing=0.0,
@@ -98,10 +121,15 @@ def make_scene_cfg(robot: RobotSpec, num_envs: int, object_mjcf: str | None = No
     )
 
 
-def make_sim(robot: RobotSpec) -> SimulationCfg:
+def make_sim(robot: RobotSpec, object_count: int = 0) -> SimulationCfg:
+    # A multi-object scene keeps all candidate assets in each replicated world and moves inactive
+    # assets away from the hand.  MuJoCo-Warp still reserves constraint slots for those entities,
+    # so scale the fixed G1/Sharpa capacity only when the scene actually contains extra objects.
+    njmax = max(robot.njmax, robot.njmax + 64 * int(object_count))
+    nconmax = max(robot.nconmax, robot.nconmax + 16 * int(object_count))
     return SimulationCfg(
-        njmax=robot.njmax,
-        nconmax=robot.nconmax,
+        njmax=njmax,
+        nconmax=nconmax,
         mujoco=MujocoCfg(
             timestep=PHYSICS_DT,
             integrator="implicitfast",
@@ -136,29 +164,50 @@ class TrackingSim:
     def __init__(self, sim_cfg: SimulationCfg, num_envs: int, robot: RobotSpec, motion: MotionLib, mdp: MDP,
                  device: str, gamma: float = 0.99, eval_mode: bool = False, max_episode_steps: int = 500,
                  reset_noise: bool = True, randomize: bool | None = None, fail_reset: float = 0.0, bin_fix: bool = False,
-                 object_mjcf: str | None = None, dynamic_object: bool = False):  # fmt: skip
+                 object_mjcf: str | None = None, dynamic_object: bool = False,
+                 object_mjcfs: dict[str, str] | None = None):  # fmt: skip
         """``randomize`` (default: not eval_mode) switches domain randomization, observation noise and
         delay, and pushes; ``eval_mode`` switches evaluation bookkeeping (no auto-reset, episode starts
         exactly on the reference)."""
         self.device = device
-        self.scene = Scene(make_scene_cfg(robot, num_envs, object_mjcf, dynamic_object), device=device)
+        self.scene = Scene(make_scene_cfg(robot, num_envs, object_mjcf, dynamic_object, object_mjcfs), device=device)
         self.sim = Simulation(num_envs=num_envs, cfg=sim_cfg, model=self.scene.compile(), device=device)
         self.scene.initialize(mj_model=self.sim.mj_model, model=self.sim.model, data=self.sim.data)
         self.robot = self.scene["robot"]
-        self.object = self.scene["object"] if object_mjcf is not None else None
+        if object_mjcfs is not None:
+            self.object_ids = tuple(object_mjcfs.keys())
+            self.objects = [self.scene[f"object_{i}"] for i in range(len(self.object_ids))]
+        elif object_mjcf is not None:
+            self.object_ids = ("__single__",)
+            self.objects = [self.scene["object"]]
+        else:
+            self.object_ids = ()
+            self.objects = []
+        self.object = self.objects[0] if len(self.objects) == 1 else None
         self.dynamic_object = bool(dynamic_object)
-        if self.object is not None:
-            if self.dynamic_object and self.object.is_fixed_base:
+        if self.objects:
+            if self.dynamic_object and any(obj.is_fixed_base for obj in self.objects):
                 raise ValueError("dynamic_object requires an object MJCF with a freejoint")
-            if not self.dynamic_object and not self.object.is_mocap:
+            if not self.dynamic_object and any(not obj.is_mocap for obj in self.objects):
                 raise ValueError("the reference object MJCF must be fixed-base mocap unless dynamic_object is set")
-        if self.object is not None and motion.object_p is None:
+        if self.objects and motion.object_p is None:
             raise ValueError("object_mjcf requires motion files with object_pos/object_quat_wxyz")
+        if object_mjcfs is not None:
+            if len(motion.clip_object_ids) != len(motion.names) or any(x is None for x in motion.clip_object_ids):
+                raise ValueError("multi-object MJCF selection requires object_id metadata for every motion clip")
+            missing_ids = sorted(set(motion.clip_object_ids) - set(self.object_ids))
+            if missing_ids:
+                raise ValueError(f"motion clips refer to unresolved object ids: {missing_ids}")
         assert list(self.robot.joint_names) == list(robot.joint_names), self.robot.joint_names
         self.N = num_envs
         self.J = robot.num_joints
         self.spec = robot
         self.motion, self.mdp, self.gamma = motion, mdp, gamma
+        self._object_index_by_id = {object_id: i for i, object_id in enumerate(self.object_ids)}
+        self._object_index_by_clip = torch.tensor(
+            [self._object_index_by_id.get(x, 0) for x in motion.clip_object_ids], dtype=torch.long, device=device
+        ) if object_mjcfs is not None else None
+        self.active_object_index = torch.zeros(self.N, dtype=torch.long, device=device)
         self.eval_mode = eval_mode
         self.randomize = (not eval_mode) if randomize is None else randomize
         self.max_episode_steps = max_episode_steps if not eval_mode else 10**9
@@ -214,19 +263,32 @@ class TrackingSim:
         self.reset(torch.arange(self.N, device=dev))
 
     def _write_object_pose(self, frames: torch.Tensor, env_ids: torch.Tensor) -> None:
-        if self.object is None:
+        if not self.objects:
             return
-        pose = torch.cat((self.motion.object_p[frames] + self.scene.env_origins[env_ids],
-                          mat_to_quat(self.motion.object_R[frames])), -1)
-        if self.object.is_mocap:
-            self.object.write_mocap_pose_to_sim(pose, env_ids=env_ids)
-        elif self.dynamic_object:
-            # A dynamic object is initialized at the recorded pose and then left to physics.  The
-            # motion files do not yet carry object velocity, so the first dynamic smoke uses zero
-            # initial velocity and does not write the object again during step().
-            self.object.write_root_state_to_sim(
-                torch.cat((pose, torch.zeros(len(env_ids), 6, device=self.device)), -1), env_ids=env_ids
-            )
+        if self._object_index_by_clip is not None:
+            active = self._object_index_by_clip[self.motion.clip_id[frames]]
+            self.active_object_index[env_ids] = active
+        else:
+            active = torch.zeros(len(env_ids), dtype=torch.long, device=self.device)
+            self.active_object_index[env_ids] = active
+        pose_active = torch.cat((self.motion.object_p[frames] + self.scene.env_origins[env_ids],
+                                 mat_to_quat(self.motion.object_R[frames])), -1)
+        for i, obj in enumerate(self.objects):
+            # Keep inactive assets far from the hand while retaining a valid state in every replicated world.
+            hidden = torch.zeros_like(pose_active)
+            hidden[:, 0] = 100.0 + 10.0 * i
+            hidden[:, 2] = 0.1
+            hidden[:, :3] += self.scene.env_origins[env_ids]
+            pose = torch.where((active == i).unsqueeze(-1), pose_active, hidden)
+            if obj.is_mocap:
+                obj.write_mocap_pose_to_sim(pose, env_ids=env_ids)
+            elif self.dynamic_object:
+                # A dynamic object is initialized at the recorded pose and then left to physics.  The
+                # motion files do not yet carry object velocity, so the first dynamic smoke uses zero
+                # initial velocity and does not write the object again during step().
+                obj.write_root_state_to_sim(
+                    torch.cat((pose, torch.zeros(len(env_ids), 6, device=self.device)), -1), env_ids=env_ids
+                )
 
     def _write_reference_root(self, frames: torch.Tensor, env_ids: torch.Tensor | None = None,
                               next_frames: torch.Tensor | None = None, fraction: torch.Tensor | None = None) -> None:
@@ -286,11 +348,14 @@ class TrackingSim:
         relative angular velocity, and an active mask.  It is used by the training-side world
         model and critic only.  The deployed policy never receives this tensor.
         """
-        if self.object is None or not self.dynamic_object:
+        if not self.objects or not self.dynamic_object:
             raise ValueError("object_state requires a dynamic object")
-        idx = self.object.indexing
-        object_q = self.sim.data.qpos[:, idx.free_joint_q_adr]
-        object_v = self.sim.data.qvel[:, idx.free_joint_v_adr]
+        object_q_all = torch.stack([self.sim.data.qpos[:, obj.indexing.free_joint_q_adr] for obj in self.objects], 1)
+        object_v_all = torch.stack([self.sim.data.qvel[:, obj.indexing.free_joint_v_adr] for obj in self.objects], 1)
+        gather_q = self.active_object_index.view(self.N, 1, 1).expand(-1, 1, 7)
+        gather_v = self.active_object_index.view(self.N, 1, 1).expand(-1, 1, 6)
+        object_q = object_q_all.gather(1, gather_q).squeeze(1)
+        object_v = object_v_all.gather(1, gather_v).squeeze(1)
         object_p = object_q[:, :3] - self.scene.env_origins
         object_R = quat_to_mat(object_q[:, 3:7])
         object_w = (object_R @ object_v[:, 3:6].unsqueeze(-1)).squeeze(-1)
@@ -552,7 +617,7 @@ class TrackingSim:
             self.sim.forward()
         S1 = self.state()
         object_s1 = self.object_state() if self.dynamic_object else None
-        if self.object is not None and self.object.is_mocap:
+        if self.objects and self.objects[0].is_mocap:
             self._write_object_pose(f1, torch.arange(self.N, device=self.device))
         r, terms = self.mdp.reward(S1, f1, a, a_prev, terms=True, object_state=object_s1)
         term = self.mdp.termination(S1, f1)

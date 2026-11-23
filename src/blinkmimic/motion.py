@@ -27,6 +27,7 @@ class MotionLib:
         self.names = [os.path.splitext(os.path.basename(f))[0] for f in files]
         ps, qs, js = [], [], []
         object_ps, object_qs = [], []
+        clip_object_ids: list[str | None] = []
         object_mode: bool | None = None
         lens = []
         for f in files:
@@ -42,6 +43,7 @@ class MotionLib:
                 object_q = torch.tensor(object_q, dtype=torch.float32)
                 if object_p.shape != (p.shape[0], 3) or object_q.shape != (p.shape[0], 4):
                     raise ValueError(f"{f}: object_pos/object_quat_wxyz must match motion length")
+            clip_object_ids.append(_load_object_id(f) if object_p is not None else None)
             # resample to 50 Hz
             T_src = p.shape[0]
             dur = (T_src - 1) / src_fps
@@ -64,6 +66,7 @@ class MotionLib:
         self.clip_end = self.clip_start + self.clip_len - 1  # last valid frame (inclusive)
         self.num_frames = int(sum(lens))
         self.clip_id = torch.cat([torch.full((n,), i, dtype=torch.long) for i, n in enumerate(lens)]).to(device)
+        self.clip_object_ids = clip_object_ids
 
         root_p, root_R, root_v, root_w, jq, jqd = [], [], [], [], [], []
         goal_v, goal_w, goal_qd = [], [], []
@@ -208,3 +211,16 @@ def _load_object_fields(path: str) -> tuple[np.ndarray | None, np.ndarray | None
         if not np.isfinite(np.concatenate((p, q), axis=-1)).all():
             raise ValueError(f"{path}: non-finite object metadata")
         return p, q
+
+
+def _load_object_id(path: str) -> str | None:
+    """Read the scalar object identity used to select a multi-object MJCF."""
+    if not str(path).endswith(".npz"):
+        return None
+    with np.load(path, allow_pickle=False) as data:
+        if "object_id" not in data:
+            return None
+        value = np.asarray(data["object_id"])
+        if value.ndim != 0:
+            raise ValueError(f"{path}: object_id must be a scalar string")
+        return str(value.item())

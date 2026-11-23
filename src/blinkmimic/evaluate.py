@@ -28,6 +28,8 @@ parser.add_argument("--ckpt", type=str, default=None, help="evaluate one checkpo
 parser.add_argument("--record", type=str, default=None, help="save trajectories (npz) for rendering")
 parser.add_argument("--motion_dir", type=str, default=None, help="defaults to the robot's motion directory")
 parser.add_argument("--object_mjcf", type=str, default=None, help="optional reference or dynamic object MJCF")
+parser.add_argument("--object_mjcf_dir", type=str, default=None,
+                    help="directory containing <object_id>/.isaac_usd/blinkmimic_{dynamic,reference}.xml")
 parser.add_argument("--dynamic_object", action="store_true",
                     help="use a free-root collidable object and leave it to physics after reset")
 parser.add_argument("--every", type=int, default=1, help="evaluate every n-th checkpoint")
@@ -38,8 +40,10 @@ parser.add_argument("--repeats", type=int, default=1, help="rollouts per clip")
 parser.add_argument("--seed", type=int, default=0)
 args = parser.parse_args()
 
-if args.dynamic_object and not args.object_mjcf:
-    raise ValueError("--dynamic_object requires --object_mjcf")
+if args.object_mjcf and args.object_mjcf_dir:
+    raise ValueError("pass either --object_mjcf or --object_mjcf_dir, not both")
+if args.dynamic_object and not (args.object_mjcf or args.object_mjcf_dir):
+    raise ValueError("--dynamic_object requires --object_mjcf or --object_mjcf_dir")
 
 import dataclasses
 import re
@@ -49,7 +53,7 @@ import torch
 
 import blinkmimic.networks as networks
 from blinkmimic.dr import XiLayout
-from blinkmimic.env import TrackingSim, make_sim
+from blinkmimic.env import TrackingSim, make_sim, resolve_object_mjcfs
 from blinkmimic.kinematics import Kinematics
 from blinkmimic.mdp import MAX_STEP_REWARD, MDP
 from blinkmimic.motion import MotionLib
@@ -89,6 +93,8 @@ if args.dr_from:
     print("pd_gain_scale on this robot:", robot.dr.pd_gain_scale)
 kin = Kinematics(robot, dev)
 motion = MotionLib.from_dir(args.motion_dir or robot.motion_dir, robot, kin, dev)
+object_mjcfs = resolve_object_mjcfs(args.object_mjcf_dir, motion.clip_object_ids, args.dynamic_object)
+object_count = len(object_mjcfs) if object_mjcfs is not None else int(args.object_mjcf is not None)
 mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), XiLayout(robot, dev).dim, robot.sensing,
           include_root_position_error=robot.include_root_position_error)
 C = len(motion.names)
@@ -151,9 +157,9 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
     return res
 
 
-sim_cfg = make_sim(robot)
+sim_cfg = make_sim(robot, object_count=object_count)
 env = TrackingSim(sim_cfg, N, robot, motion, mdp, dev, eval_mode=True, randomize=args.dr_from is not None,
-                  object_mjcf=args.object_mjcf, dynamic_object=args.dynamic_object)
+                  object_mjcf=args.object_mjcf, dynamic_object=args.dynamic_object, object_mjcfs=object_mjcfs)
 if args.ckpt:
     ck = torch.load(args.ckpt, map_location=dev)
     res = evaluate(env, ck, args.record)

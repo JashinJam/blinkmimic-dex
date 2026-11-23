@@ -129,6 +129,8 @@ parser.add_argument("--log_every", type=int, default=50)
 parser.add_argument("--motion_dir", type=str, default=None, help="defaults to the robot's motion directory")
 parser.add_argument("--object_mjcf", type=str, default=None,
                     help="reference or dynamic object MJCF (requires object metadata in NPZ motions)")
+parser.add_argument("--object_mjcf_dir", type=str, default=None,
+                    help="directory containing <object_id>/.isaac_usd/blinkmimic_{dynamic,reference}.xml")
 parser.add_argument("--dynamic_object", action="store_true",
                     help="use a free-root collidable object and leave it to physics after reset")
 parser.add_argument("--wm_object_state", action="store_true",
@@ -143,8 +145,10 @@ parser.add_argument("--resume", type=str, default=None)
 parser.add_argument("--amp", type=str, default="bf16", choices=["none", "bf16"], help="autocast dtype for MLP matmuls")
 args = parser.parse_args()
 
-if args.dynamic_object and not args.object_mjcf:
-    raise ValueError("--dynamic_object requires --object_mjcf")
+if args.object_mjcf and args.object_mjcf_dir:
+    raise ValueError("pass either --object_mjcf or --object_mjcf_dir, not both")
+if args.dynamic_object and not (args.object_mjcf or args.object_mjcf_dir):
+    raise ValueError("--dynamic_object requires --object_mjcf or --object_mjcf_dir")
 if args.dynamic_object and args.object_rel_reward and not args.wm_object_state:
     raise ValueError("--object_rel_reward currently compares against the recorded object reference; leave it at 0 for dynamic runs")
 if args.wm_object_state and not args.dynamic_object:
@@ -155,7 +159,7 @@ import torch.nn as nn
 
 from blinkmimic.buffer import ReplayBuffer
 from blinkmimic.dr import XiLayout
-from blinkmimic.env import PHYSICS_DT, TrackingSim, make_sim
+from blinkmimic.env import PHYSICS_DT, TrackingSim, make_sim, resolve_object_mjcfs
 from blinkmimic.kinematics import Kinematics
 from blinkmimic.mdp import MDP, RewardCfg, inv_dim, unflatten_state
 from blinkmimic.motion import CONTROL_DT, MotionLib
@@ -180,6 +184,8 @@ robot = get_robot(args.robot)
 J = robot.num_joints
 kin = Kinematics(robot, dev)
 motion = MotionLib.from_dir(args.motion_dir or robot.motion_dir, robot, kin, dev, causal_goal=args.causal_goal)
+object_mjcfs = resolve_object_mjcfs(args.object_mjcf_dir, motion.clip_object_ids, args.dynamic_object)
+object_enabled = args.object_mjcf is not None or object_mjcfs is not None
 layout = XiLayout(robot, dev)
 normalize_xi = layout.normalize
 reward_cfg = RewardCfg(w_object_rel=args.object_rel_reward, object_rel_std=args.object_rel_std)
@@ -573,15 +579,17 @@ def policy_update():
 
 
 # ------------------------------------------------------------------------------------------------
-sim_cfg = make_sim(robot)
+object_count = len(object_mjcfs) if object_mjcfs is not None else int(args.object_mjcf is not None)
+sim_cfg = make_sim(robot, object_count=object_count)
 if args.compile_more:
     # the simulator wrapper calls these once per control step in eager mode otherwise (FK + rotations: thousands of kernels)
     mdp.reward, mdp.termination, mdp.obs = torch.compile(mdp.reward), torch.compile(mdp.termination), torch.compile(mdp.obs)
     motion.goal = torch.compile(motion.goal)
-if args.object_mjcf and (args.collect_graph or args.reset_masked):
-    raise ValueError("--object_mjcf currently requires eager collection and eager resets")
+if object_enabled and (args.collect_graph or args.reset_masked):
+    raise ValueError("object MJCFs currently require eager collection and eager resets")
 env = TrackingSim(sim_cfg, args.num_envs, robot, motion, mdp, dev, gamma=args.gamma, fail_reset=args.fail_reset,
-                  bin_fix=args.bin_fix, object_mjcf=args.object_mjcf, dynamic_object=args.dynamic_object)
+                  bin_fix=args.bin_fix, object_mjcf=args.object_mjcf, dynamic_object=args.dynamic_object,
+                  object_mjcfs=object_mjcfs)
 if INIT_BINS is not None:  # --resume: the checkpoint's reset-sampler statistics (episodes already running keep their start)
     env.bin_G.copy_(INIT_BINS["bin_G"]), env.bin_fail.copy_(INIT_BINS["bin_fail"]), env.bin_w_avg.copy_(INIT_BINS["bin_w_avg"])
 buffer = ReplayBuffer(args.buffer_steps, args.num_envs, dev, J, layout.dim,
@@ -738,8 +746,8 @@ if EPROBE:
     assert not args.eprobe_async or args.eprobe_graph, "--eprobe_async needs --eprobe_graph"
     EP_PI = copy.deepcopy(pi_avg.module) if args.eprobe_async else pi_avg.module  # sweep policy (async: a snapshot)
     EP_SIDE, EP_ASYNC, ITER_NOW = (torch.cuda.Stream() if args.eprobe_async else None), {}, [0]
-    penv = TrackingSim(make_sim(robot), P_EP, robot, motion, mdp, dev, eval_mode=True, randomize=False, reset_noise=False,
-                       object_mjcf=args.object_mjcf, dynamic_object=args.dynamic_object)
+    penv = TrackingSim(make_sim(robot, object_count=object_count), P_EP, robot, motion, mdp, dev, eval_mode=True, randomize=False, reset_noise=False,
+                       object_mjcf=args.object_mjcf, dynamic_object=args.dynamic_object, object_mjcfs=object_mjcfs)
     EP_FAIL = torch.zeros(motion.num_bins, device=dev)  # decayed counts of first failures per bin
     # bin b -> the next bin of the same clip (or itself at the clip end): walking it --eprobe_win times spreads a failure
     # weight back over the window before it
