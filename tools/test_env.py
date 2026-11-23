@@ -53,7 +53,6 @@ mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev),
           cfg=reward_cfg, include_root_position_error=robot.include_root_position_error)
 env = TrackingSim(make_sim(robot), args.num_envs, robot, motion, mdp, dev, eval_mode=True,
                   object_mjcf=args.object_mjcf, dynamic_object=args.dynamic_object)
-frames = motion.clip_start[torch.arange(args.num_envs, device=dev) % len(motion.names)] + 100
 if args.object_mjcf:
     if motion.object_p is None:
         raise ValueError("--object_mjcf requires motion files with object_pos/object_quat_wxyz")
@@ -67,6 +66,11 @@ if args.object_mjcf:
               "robot conaffinity", sorted({int(model.geom_conaffinity[i]) for i in robot_ids}),
               "object contype", sorted({int(model.geom_contype[i]) for i in object_ids}),
               "object conaffinity", sorted({int(model.geom_conaffinity[i]) for i in object_ids}))
+clip_len = int(motion.clip_len[0].item())
+start_offset = min(100, max(0, clip_len - 2))
+frames = motion.clip_start[torch.arange(args.num_envs, device=dev) % len(motion.names)] + start_offset
+steps = max(0, int(motion.clip_end[0].item()) - int(frames[0].item()))
+print(f"smoke window: start_offset={start_offset} steps={steps} clip_len={clip_len}")
 env.reset(torch.arange(args.num_envs, device=dev), frames)
 env.refresh()
 if args.object_mjcf:
@@ -95,7 +99,7 @@ print("FK linvel err", (bv - sv[..., :3]).norm(dim=-1).max().item(), " angvel er
 print("ref body vs FK(sim) pos err", (motion.body_p[frames] - bp).norm(dim=-1).max().item())
 # open-loop reference playback via joint targets
 rs = []
-for t in range(150):
+for t in range(steps):
     f1 = env.f + 1
     a = (motion.q[f1] - env.default_q) / env.alpha
     out = env.step(a)
