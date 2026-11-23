@@ -122,7 +122,8 @@ class MDP:
         return o + (2 * torch.rand_like(o) - 1) * self.obs_noise
 
     # ---------------- reward / termination ----------------
-    def reward(self, S, f, a, a_prev, terms: bool = False, w_contact: float = 0.0):
+    def reward(self, S, f, a, a_prev, terms: bool = False, w_contact: float = 0.0,
+               object_state: torch.Tensor | None = None):
         """Per-step reward (already multiplied by dt) comparing S with reference frame f.
 
         ``w_contact`` > 0 adds the InstantTrack contact term: a smooth foot-contact indicator (ankle-roll
@@ -157,9 +158,19 @@ class MDP:
         if c.w_object_rel:
             if m.object_p is None:
                 raise ValueError("object-relative reward requires motion files with object_pos/object_quat_wxyz")
-            obj_p = m.object_p[f]
-            rel = bp[..., 1:, :] - obj_p.unsqueeze(-2)
-            rel_ref = m.body_p[f][..., 1:, :] - obj_p.unsqueeze(-2)
+            if object_state is None:
+                obj_p = m.object_p[f]
+                rel = bp[..., 1:, :] - obj_p.unsqueeze(-2)
+                rel_ref = m.body_p[f][..., 1:, :] - obj_p.unsqueeze(-2)
+            else:
+                if object_state.shape[-1] < 3:
+                    raise ValueError("object_state must contain relative position")
+                # The privileged object slot stores the object's position in the current robot-root frame.
+                # Express the reference hand/object displacement in the reference root frame as well.
+                rel = mv3(R.transpose(-1, -2).unsqueeze(-3), bp[..., 1:, :] - p.unsqueeze(-2))
+                rel = rel - object_state[..., None, :3]
+                rel_ref = mv3(m.root_R[f].transpose(-1, -2).unsqueeze(-3),
+                              m.body_p[f][..., 1:, :] - m.object_p[f].unsqueeze(-2))
             e_obj = ((rel - rel_ref) ** 2).sum(-1).mean(-1)
             r_object = torch.exp(-e_obj / c.object_rel_std**2)
             r = r + c.w_object_rel * r_object * CONTROL_DT
@@ -201,7 +212,7 @@ class MDP:
         alive = (1 - torch.sigmoid((e_z - self.cfg.term_height) / tz)) * (1 - torch.sigmoid((e_tilt - self.cfg.term_tilt) / tt))
         return 1 - alive
 
-    def critic_features(self, S, f, xi) -> torch.Tensor:
+    def critic_features(self, S, f, xi, object_state: torch.Tensor | None = None) -> torch.Tensor:
         """Critic input: invariant state, goal, sim context, and robot-vs-reference errors."""
         m = self.motion
         p, R, v, w, q, qd = S
@@ -215,4 +226,7 @@ class MDP:
         e_body = mv3(Ht.unsqueeze(-3), ref_bp - bp).flatten(-2)
         e_root = mv3(Ht, rp - p)
         rel = mat_to_6d(mm3(R.transpose(-1, -2), rR))
-        return torch.cat((invariant_features(S), m.q[f] - q, e_body, e_root, rel, xi), -1)
+        parts = (invariant_features(S), m.q[f] - q, e_body, e_root, rel, xi)
+        if object_state is not None:
+            parts += (object_state,)
+        return torch.cat(parts, -1)

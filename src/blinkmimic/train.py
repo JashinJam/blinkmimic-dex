@@ -131,6 +131,8 @@ parser.add_argument("--object_mjcf", type=str, default=None,
                     help="reference or dynamic object MJCF (requires object metadata in NPZ motions)")
 parser.add_argument("--dynamic_object", action="store_true",
                     help="use a free-root collidable object and leave it to physics after reset")
+parser.add_argument("--wm_object_state", action="store_true",
+                    help="give the training world model and critic a privileged dynamic-object state slot; the Actor remains object-blind")
 parser.add_argument("--object_rel_reward", type=float, default=0.0,
                     help="dense hand-object relative-position reward weight used only during training")
 parser.add_argument("--object_rel_std", type=float, default=0.05,
@@ -143,8 +145,10 @@ args = parser.parse_args()
 
 if args.dynamic_object and not args.object_mjcf:
     raise ValueError("--dynamic_object requires --object_mjcf")
-if args.dynamic_object and args.object_rel_reward:
+if args.dynamic_object and args.object_rel_reward and not args.wm_object_state:
     raise ValueError("--object_rel_reward currently compares against the recorded object reference; leave it at 0 for dynamic runs")
+if args.wm_object_state and not args.dynamic_object:
+    raise ValueError("--wm_object_state requires --dynamic_object")
 
 import torch
 import torch.nn as nn
@@ -184,6 +188,9 @@ mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev),
 pipe = ObsPipeline(robot, mdp, layout, dev, PHYSICS_DT)
 K, Hh, HZ = args.goal_frames, args.hist, args.horizon
 GOAL_DIM = motion.goal_dim(K)
+OBJECT_STATE_DIM = 13 if args.wm_object_state else 0
+if OBJECT_STATE_DIM:
+    mdp.critic_extra += OBJECT_STATE_DIM
 CRITIC_IN = inv_dim(J) + mdp.critic_extra + GOAL_DIM
 
 widths = lambda s: tuple(int(x) for x in s.split(","))  # noqa: E731
@@ -191,7 +198,7 @@ networks.RunningNorm.no_sync = args.no_sync
 rotations.ELEMENTWISE = args.fused_rot
 
 wm = WorldModel(J, layout.dim, use_prev_action=robot.has_action_delay, hidden=widths(args.wm_hidden),
-                structured=args.wm_structured, dt=CONTROL_DT).to(dev)  # fmt: skip
+                structured=args.wm_structured, dt=CONTROL_DT, object_state_dim=OBJECT_STATE_DIM).to(dev)  # fmt: skip
 pi = Policy(mdp.obs_dim, GOAL_DIM, J, hist=Hh, enc_hidden=widths(args.enc_hidden), dec_hidden=widths(args.dec_hidden),
             **policy_kwargs(vars(args), robot)).to(dev)
 critic = Critic(CRITIC_IN).to(dev)
@@ -263,16 +270,26 @@ if args.resume:
 
 # per-component floors on the error normalization (pos, rot, lin vel, ang vel, q, qd increments)
 ERR_FLOOR = torch.cat((torch.full((3,), 3e-3), torch.full((3,), 5e-3), torch.full((3,), 2e-2), torch.full((3,), 5e-2),
-                       torch.full((J,), 3e-3), torch.full((J,), 5e-2))).to(dev)  # fmt: skip
+                       torch.full((J,), 3e-3), torch.full((J,), 5e-2),
+                       torch.full((OBJECT_STATE_DIM,), 1e-2))).to(dev)  # fmt: skip
 
 
-def _wm_rollout(s, a, a_prev, xi):
+def _wm_rollout(s, a, a_prev, xi, object_s=None):
     S = unflatten_state(s[:, 0])
     preds = []
+    O = None
+    object_preds = []
+    if OBJECT_STATE_DIM:
+        O = object_s[:, 0]
     for j in range(args.wm_window):
-        S = wm.step(S, a[:, j], a_prev[:, j], normalize_xi(xi[:, j]))
+        if OBJECT_STATE_DIM:
+            S, O = wm.step(S, a[:, j], a_prev[:, j], normalize_xi(xi[:, j]), O)
+            object_preds.append(O)
+        else:
+            S = wm.step(S, a[:, j], a_prev[:, j], normalize_xi(xi[:, j]))
         preds.append(S)
-    return tuple(torch.stack([P[i] for P in preds], 1) for i in range(6))  # (B, k, ...)
+    robot_preds = tuple(torch.stack([P[i] for P in preds], 1) for i in range(6))
+    return robot_preds, torch.stack(object_preds, 1) if OBJECT_STATE_DIM else None
 
 
 FEET = [robot.tracked_bodies.index(b) for b in ("left_ankle_roll_link", "right_ankle_roll_link")] if robot.name == "g1" else []
@@ -282,37 +299,43 @@ if args.ref_contact_fix:
     motion.set_ref_contact(FEET)
 
 
-def _wm_err(S_hat, s1, mask):
+def _wm_err(S_hat, O_hat, s1, O1, mask):
     std = torch.maximum(wm.inc_norm.std(), ERR_FLOOR)
     S1 = unflatten_state(s1)
-    e = (wm.state_error(S_hat, S1) / std) ** 2  # (B, k, D)
+    e = (wm.state_error(S_hat, S1, O_hat, O1) / std) ** 2  # (B, k, D)
     e = e.mean(-1)
     return (e * mask).sum() / s1.shape[0], e[:, -1]
 
 
-def _imag_step(S, o_hist, a_prev, f, xi, xi_n, g):
+def _imag_step(S, O, o_hist, a_prev, f, xi, xi_n, g):
     a = pi(o_hist, g)
-    S1 = wm.step(S, a, a_prev, xi_n)
+    if OBJECT_STATE_DIM:
+        S1, O1 = wm.step(S, a, a_prev, xi_n, O)
+    else:
+        S1, O1 = wm.step(S, a, a_prev, xi_n), None
     f1 = f + 1
     o1 = mdp.add_noise(mdp.obs(S1, a, xi, f1))
     o_hist = torch.cat((o_hist[:, 1:], o1.unsqueeze(1)), 1)
-    return S1, a, o_hist, f1, motion.goal(f1, K)
+    return S1, O1, a, o_hist, f1, motion.goal(f1, K)
 
 
-def _imag_step_sensed(S, o_hist, a_prev, f, xi, xi_n, g, st):
+def _imag_step_sensed(S, O, o_hist, a_prev, f, xi, xi_n, g, st):
     """Imagination step with the robot's stateful signal chain (filters, delay) at the control rate."""
     a = pi(o_hist, g)
-    S1 = wm.step(S, a, a_prev, xi_n)
+    if OBJECT_STATE_DIM:
+        S1, O1 = wm.step(S, a, a_prev, xi_n, O)
+    else:
+        S1, O1 = wm.step(S, a, a_prev, xi_n), None
     f1 = f + 1
     gyro, accel = pipe.imu_from_states(S, S1, CONTROL_DT) if robot.sensing.imu is not None else (None, None)
     st = pipe.filter_update(st, S1[5], gyro, accel, xi, CONTROL_DT, noise=True, ctrl_rate=True)
     o1, st = pipe.observe(st, pipe.raw_obs(st, S1, a, xi, f1), noise=True, delay=True)
     o_hist = torch.cat((o_hist[:, 1:], o1.unsqueeze(1)), 1)
-    return S1, a, o_hist, f1, motion.goal(f1, K), st
+    return S1, O1, a, o_hist, f1, motion.goal(f1, K), st
 
 
-def _reward_term(S, f, a, a_prev):
-    return mdp.reward(S, f, a, a_prev, w_contact=args.contact_reward), mdp.soft_termination(S, f)
+def _reward_term(S, O, f, a, a_prev):
+    return mdp.reward(S, f, a, a_prev, w_contact=args.contact_reward, object_state=O), mdp.soft_termination(S, f)
 
 
 def _gae_targets(V, rews, dones):
@@ -329,12 +352,12 @@ def _critic_loss(X, Y):
     return ((critic(X) - Y) ** 2).mean()
 
 
-def _wm_norm_data(S0, S1, a, a_prev, xi):
-    return wm.inputs(S0, a, a_prev, normalize_xi(xi)), wm.targets(S0, S1), WorldModel.increments(S0, S1)
+def _wm_norm_data(S0, S1, a, a_prev, xi, O0=None, O1=None):
+    return wm.inputs(S0, a, a_prev, normalize_xi(xi), O0), wm.targets(S0, S1, O0, O1), wm.increments(S0, S1, O0, O1)
 
 
-def _critic_input(S, f, xi_n, g):
-    return torch.cat((mdp.critic_features(S, f, xi_n), g), -1)
+def _critic_input(S, O, f, xi_n, g):
+    return torch.cat((mdp.critic_features(S, f, xi_n, O), g), -1)
 
 
 wm_rollout = torch.compile(_wm_rollout)
@@ -361,6 +384,8 @@ def set_requires_grad(m: nn.Module, flag: bool):
 
 # ------------------------------------------------------------------------------------------------
 mirror = Mirror(robot, layout.slices, dev) if args.wm_mirror > 0 else None
+if mirror is not None and OBJECT_STATE_DIM:
+    raise ValueError("--wm_mirror is not implemented for the privileged object state slot")
 
 
 def _mirror_windows(w: dict, n: int) -> dict:
@@ -376,8 +401,8 @@ def wm_update():
     w = buffer.sample_windows(args.wm_batch, args.wm_window)
     if mirror is not None:
         w = _mirror_windows(w, int(args.wm_batch * args.wm_mirror))
-    S_hat = wm_rollout(w["s"], w["a"], w["a_prev"], w["xi"])
-    loss, e_last = wm_err(S_hat, w["s1"], w["mask"])
+    S_hat, O_hat = wm_rollout(w["s"], w["a"], w["a_prev"], w["xi"], w.get("object_s"))
+    loss, e_last = wm_err(S_hat, O_hat, w["s1"], w.get("object_s1"), w["mask"])
     opt_wm.zero_grad(set_to_none=True)
     loss.backward()
     nn.utils.clip_grad_norm_(wm.parameters(), 1.0)
@@ -452,6 +477,7 @@ class Graphed:
 def policy_update():
     s, h = sample_valid_starts(args.pi_batch)
     S = unflatten_state(s["s"])
+    O = s["object_s"] if OBJECT_STATE_DIM else None
     xi, f, a_prev = s["xi"], s["f"], s["a_prev"]
     xi_n = normalize_xi(xi)
     if pipe.stateful:  # the observations the policy actually saw, and the sensing state after the last one
@@ -466,20 +492,21 @@ def policy_update():
     g0 = motion.goal(f, K)
     g = g0
     S0 = S
-    Ss, As, Aps, Fs, Gs = [], [], [], [], []
+    Ss, Os, As, Aps, Fs, Gs = [], [], [], [], [], []
     for t in range(HZ):
         Aps.append(a_prev)
         if pipe.stateful:
-            S, a_prev, o_hist, f, g, st = imag_step_sensed(S, o_hist, a_prev, f, xi, xi_n, g, st)
+            S, O, a_prev, o_hist, f, g, st = imag_step_sensed(S, O, o_hist, a_prev, f, xi, xi_n, g, st)
         else:
-            S, a_prev, o_hist, f, g = imag_step(S, o_hist, a_prev, f, xi, xi_n, g)
-        Ss.append(S), As.append(a_prev), Fs.append(f), Gs.append(g)
+            S, O, a_prev, o_hist, f, g = imag_step(S, O, o_hist, a_prev, f, xi, xi_n, g)
+        Ss.append(S), Os.append(O), As.append(a_prev), Fs.append(f), Gs.append(g)
     flat = lambda xs: torch.stack(xs).flatten(0, 1)  # noqa: E731  (H*B, ...)
     S_all = tuple(flat([St[i] for St in Ss]) for i in range(6))
+    O_all = flat(Os) if OBJECT_STATE_DIM else None
     f_all = flat(Fs)
-    r, d = reward_term(S_all, f_all, flat(As), flat(Aps))
+    r, d = reward_term(S_all, O_all, f_all, flat(As), flat(Aps))
     r, d = r.view(HZ, B), d.view(HZ, B)
-    v_boot = critic((critic_input_c if args.compile_more else _critic_input)(S, f, xi_n, g))
+    v_boot = critic((critic_input_c if args.compile_more else _critic_input)(S, O, f, xi_n, g))
     # --cuda_graph: survival products as a loop (cumprod's backward reads the host)
     J, c_t, c = actor_objective(r, d, v_boot, args.gamma, loop_cumprod=GRAPH)
     r_sum = (c_t * r).detach().sum(0)
@@ -522,10 +549,11 @@ def policy_update():
     v_loss = torch.zeros(())
     with torch.no_grad():
         S_c = tuple(torch.cat((S0[i].unsqueeze(0), torch.stack([St[i].detach() for St in Ss])), 0).flatten(0, 1) for i in range(6))
+        O_c = torch.cat((s["object_s"].unsqueeze(0), torch.stack(Os).detach()), 0).flatten(0, 1) if OBJECT_STATE_DIM else None
         f_c = torch.cat((s["f"].unsqueeze(0), torch.stack(Fs)), 0).flatten()
         g_c = torch.cat((g0.unsqueeze(0), torch.stack(Gs)), 0).flatten(0, 1)
         xi_c = xi_n.unsqueeze(0).expand(HZ + 1, -1, -1).flatten(0, 1)
-        X = critic_input_c(S_c, f_c, xi_c, g_c).view(HZ + 1, B, -1)
+        X = critic_input_c(S_c, O_c, f_c, xi_c, g_c).view(HZ + 1, B, -1)
     critic.norm.update(X)
     with torch.no_grad():
         targets = (gae_targets_c if args.fused_adam else _gae_targets)(critic(X), rews, dones)  # (H, B)
@@ -557,7 +585,8 @@ env = TrackingSim(sim_cfg, args.num_envs, robot, motion, mdp, dev, gamma=args.ga
 if INIT_BINS is not None:  # --resume: the checkpoint's reset-sampler statistics (episodes already running keep their start)
     env.bin_G.copy_(INIT_BINS["bin_G"]), env.bin_fail.copy_(INIT_BINS["bin_fail"]), env.bin_w_avg.copy_(INIT_BINS["bin_w_avg"])
 buffer = ReplayBuffer(args.buffer_steps, args.num_envs, dev, J, layout.dim,
-                      mdp.obs_dim if pipe.stateful else None, pipe.state_dim if pipe.stateful else None)  # fmt: skip
+                      mdp.obs_dim if pipe.stateful else None, pipe.state_dim if pipe.stateful else None,
+                      OBJECT_STATE_DIM)  # fmt: skip
 obs_hist = torch.zeros(args.num_envs, Hh, mdp.obs_dim, device=dev)
 
 
@@ -579,7 +608,8 @@ def _collect_core():
     out = env.step_core(a)
     buffer.add_device(out)
     S0, S1 = unflatten_state(out["s"]), unflatten_state(out["s1"])
-    wm_in, wm_out, wm_inc = (wm_norm_data_c if args.compile_more else _wm_norm_data)(S0, S1, out["a"], out["a_prev"], out["xi"])
+    wm_in, wm_out, wm_inc = (wm_norm_data_c if args.compile_more else _wm_norm_data)(
+        S0, S1, out["a"], out["a_prev"], out["xi"], out.get("object_s"), out.get("object_s1"))
     wm.in_norm.update(wm_in)
     wm.out_norm.update(wm_out)
     wm.inc_norm.update(wm_inc)
@@ -670,7 +700,8 @@ def collect(n_steps: int, stats: dict):
         out = env.step(a)
         buffer.add(out)
         S0, S1 = unflatten_state(out["s"]), unflatten_state(out["s1"])
-        wm_in, wm_out, wm_inc = (wm_norm_data_c if args.compile_more else _wm_norm_data)(S0, S1, out["a"], out["a_prev"], out["xi"])
+        wm_in, wm_out, wm_inc = (wm_norm_data_c if args.compile_more else _wm_norm_data)(
+            S0, S1, out["a"], out["a_prev"], out["xi"], out.get("object_s"), out.get("object_s1"))
         wm.in_norm.update(wm_in)
         wm.out_norm.update(wm_out)
         wm.inc_norm.update(wm_inc)

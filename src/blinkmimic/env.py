@@ -24,7 +24,7 @@ from .dr import DomainRandomizer, XiLayout
 from .mdp import MAX_STEP_REWARD, MDP, flatten_state
 from .motion import CONTROL_DT, MotionLib
 from .robot import RobotSpec
-from .rotations import mat_to_quat, quat_slerp, quat_to_mat, so3_exp
+from .rotations import mat_to_quat, mm3, mv3, quat_slerp, quat_to_mat, so3_exp, so3_log
 from .sensing import ObsPipeline
 
 
@@ -279,6 +279,31 @@ class TrackingSim:
         d = self.robot.data
         return (p, R, root_v[:, :3].clone(), w, d.joint_pos.clone(), d.joint_vel.clone())
 
+    def object_state(self) -> torch.Tensor:
+        """Return the dynamic object's privileged state relative to the current robot root.
+
+        The layout is relative position, relative rotation vector, relative linear velocity,
+        relative angular velocity, and an active mask.  It is used by the training-side world
+        model and critic only.  The deployed policy never receives this tensor.
+        """
+        if self.object is None or not self.dynamic_object:
+            raise ValueError("object_state requires a dynamic object")
+        idx = self.object.indexing
+        object_q = self.sim.data.qpos[:, idx.free_joint_q_adr]
+        object_v = self.sim.data.qvel[:, idx.free_joint_v_adr]
+        object_p = object_q[:, :3] - self.scene.env_origins
+        object_R = quat_to_mat(object_q[:, 3:7])
+        object_w = (object_R @ object_v[:, 3:6].unsqueeze(-1)).squeeze(-1)
+        robot_p, robot_R, robot_v, robot_w, _, _ = self.state()
+        Rt = robot_R.transpose(-1, -2)
+        rel_p = mv3(Rt, object_p - robot_p)
+        rel_R = mm3(Rt, object_R)
+        rel_rot = so3_log(rel_R)
+        rel_v = mv3(Rt, object_v[:, :3] - robot_v)
+        rel_w = mv3(Rt, object_w - robot_w)
+        active = torch.ones((self.N, 1), device=self.device, dtype=rel_p.dtype)
+        return torch.cat((rel_p, rel_rot, rel_v, rel_w, active), -1)
+
     # ------------------------------------------------------------------ reset
     def sample_frames(self, n: int, gate: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         """``gate`` (reset_masked): a 0-dim bool; the running average bin_w_avg only advances where it is true (the
@@ -503,6 +528,7 @@ class TrackingSim:
         if self.spec.kinematic_root:
             self._write_reference_root(f)
         S = self.state()
+        object_s = self.object_state() if self.dynamic_object else None
         xi = self.xi.clone()
         a_prev = self.a_prev.clone()
         ep_step = self.ep_step.clone()
@@ -525,9 +551,10 @@ class TrackingSim:
         if self.spec.kinematic_root:
             self.sim.forward()
         S1 = self.state()
+        object_s1 = self.object_state() if self.dynamic_object else None
         if self.object is not None and self.object.is_mocap:
             self._write_object_pose(f1, torch.arange(self.N, device=self.device))
-        r, terms = self.mdp.reward(S1, f1, a, a_prev, terms=True)
+        r, terms = self.mdp.reward(S1, f1, a, a_prev, terms=True, object_state=object_s1)
         term = self.mdp.termination(S1, f1)
         clip_end = self.motion.clip_end[self.motion.clip_id[f]]
         timeout = (f1 >= clip_end) | (ep_step + 1 >= self.max_episode_steps)
@@ -536,6 +563,9 @@ class TrackingSim:
             "s": flatten_state(S), "a": a.clone(), "a_prev": a_prev, "f": f, "s1": flatten_state(S1), "r": r,
             "term": term, "done": done, "ep_step": ep_step, "xi": xi, "terms": terms, "cut": done,
         }  # fmt: skip
+        if self.dynamic_object:
+            out["object_s"] = object_s
+            out["object_s1"] = object_s1
         if self.pipe.stateful:
             out["o"], out["obs_state"] = o, self.pipe.pack(o_state)
         if self.push_enabled:
