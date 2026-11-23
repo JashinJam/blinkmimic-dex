@@ -126,8 +126,13 @@ def make_sim(robot: RobotSpec, object_count: int = 0) -> SimulationCfg:
     # A multi-object scene keeps all candidate assets in each replicated world and moves inactive
     # assets away from the hand.  MuJoCo-Warp still reserves constraint slots for those entities,
     # so scale the fixed G1/Sharpa capacity only when the scene actually contains extra objects.
-    njmax = max(robot.njmax, robot.njmax + 64 * int(object_count))
-    nconmax = max(robot.nconmax, robot.nconmax + 16 * int(object_count))
+    # Each replicated object contributes collision geoms and contacts to every
+    # world.  The original increment was sufficient for the small benchmark
+    # split, but larger multi-object sets can exceed MuJoCo-Warp's constraint
+    # allocation before the first reset.  Reserve a bounded margin per object
+    # so adding clips or object IDs does not make environment construction fail.
+    njmax = max(robot.njmax, robot.njmax + 128 * int(object_count))
+    nconmax = max(robot.nconmax, robot.nconmax + 32 * int(object_count))
     return SimulationCfg(
         njmax=njmax,
         nconmax=nconmax,
