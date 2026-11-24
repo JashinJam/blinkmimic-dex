@@ -768,7 +768,7 @@ def collect(n_steps: int, stats: dict):
         if args.reward_term_log:
             for name in REWARD_TERM_NAMES:
                 if name in out["terms"]:
-                    stats[name].append(out["terms"][name].mean())
+                    stats[name].append(torch.nanmean(out["terms"][name]))
         buffer.add(out)
         S0, S1 = unflatten_state(out["s"]), unflatten_state(out["s1"])
         wm_in, wm_out, wm_inc = (wm_norm_data_c if args.compile_more else _wm_norm_data)(
