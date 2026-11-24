@@ -742,10 +742,10 @@ class TrackingSim:
                 term[bad_ids] = True
                 out["r"][bad_ids] = 0.0
                 out["s1"][bad_ids] = out["s"][bad_ids]
-                if "object_s1" in out:
-                    out["object_s1"][bad_ids] = out["object_s"][bad_ids]
-                if "tactile1" in out:
-                    out["tactile1"][bad_ids] = out["tactile"][bad_ids]
+                for key in ("s", "s1", "a", "a_prev", "xi", "object_s", "object_s1", "tactile", "tactile1"):
+                    if key in out:
+                        values = out[key][bad_ids]
+                        out[key][bad_ids] = torch.where(torch.isfinite(values), values, torch.zeros_like(values))
                 G = self.ep_disc_ret[ids] + torch.where(term[ids], 0.0, (self.gamma**T) * (self.ep_ret[ids] / T) / (1 - self.gamma))
             b = self.start_bin[ids]
             if self.bin_fix:
