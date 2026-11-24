@@ -152,6 +152,8 @@ parser.add_argument("--object_rel_std", type=float, default=0.05,
                     help="standard deviation in metres for the hand-object relative-position reward")
 parser.add_argument("--wuji_reward_scale", type=float, default=5.0,
                     help="numerical scale for reward_profile=wuji_v1, relative to the released per-step reward")
+parser.add_argument("--reward_term_log", action="store_true",
+                    help="append raw Wuji reward-term means to train_log.csv for bounded reward diagnostics")
 parser.add_argument("--log_dir", type=str, default=os.path.join(REPO, "logs", "run"))
 parser.add_argument("--seed", type=int, default=0)
 parser.add_argument("--resume", type=str, default=None)
@@ -176,6 +178,8 @@ if args.reward_profile == "wuji_v1" and args.dynamic_object and not args.wm_obje
     raise ValueError("--reward_profile wuji_v1 with dynamic objects requires --wm_object_state")
 if args.reward_profile == "wuji_v1" and args.wuji_reward_scale <= 0:
     raise ValueError("--wuji_reward_scale must be positive")
+if args.reward_term_log and args.collect_graph:
+    raise ValueError("--reward_term_log currently requires eager collection")
 if args.wm_object_state and not args.dynamic_object:
     raise ValueError("--wm_object_state requires --dynamic_object")
 if args.tactile_gru:
@@ -761,6 +765,10 @@ def collect(n_steps: int, stats: dict):
         a = pi(obs_hist, g, context=context)
         a = torch.clamp(a + args.action_noise * torch.randn_like(a), -20, 20)
         out = env.step(a)
+        if args.reward_term_log:
+            for name in REWARD_TERM_NAMES:
+                if name in out["terms"]:
+                    stats[name].append(out["terms"][name].mean())
         buffer.add(out)
         S0, S1 = unflatten_state(out["s"]), unflatten_state(out["s1"])
         wm_in, wm_out, wm_inc = (wm_norm_data_c if args.compile_more else _wm_norm_data)(
@@ -986,13 +994,17 @@ def eprobe_finish(it, lead, t0, fail_f):
     print(f"--eprobe it {it}: lead {lead} | {nf}/{P} failures {fl[:8]} | {time.time() - t0:.1f} s{lag}", flush=True)
 
 
+REWARD_TERM_NAMES = ("wuji_object_pose", "wuji_hand_object", "wuji_hand_tracking", "wuji_action_smooth")
 stats = {"r": [], "ep_len": [], "ep_ret": [], "term": [], "task_fail": [], "done": []}
+if args.reward_term_log:
+    stats.update({name: [] for name in REWARD_TERM_NAMES})
 collect(args.warmup_steps, stats)  # the replay buffer is not checkpointed, so a resumed run refills it too
 log_path = os.path.join(args.log_dir, "train_log.csv")
 log_f = open(log_path, "a")
 if start_it == 0:
     log_f.write("iteration,wall_h,sim_steps,wm_loss,wm_err8,pi_loss,v_loss,imag_rew,pi_gradnorm,imag_survival,sim_rew,ep_len,ep_ret_norm,term_frac,task_object_fail_frac,it_per_s,lr"
-                ",pi_lr,pi_mult,nonfinite" + (",tactile_aux_loss" if args.tactile_gru else "") + "\n")  # fmt: skip
+                ",pi_lr,pi_mult,nonfinite" + (",tactile_aux_loss" if args.tactile_gru else "")
+                + ("," + ",".join(REWARD_TERM_NAMES) if args.reward_term_log else "") + "\n")  # fmt: skip
     log_f.flush()
 LOG_EXTRA = "pi_lr" in open(log_path).readline()  # lr = base LR; pi_lr = policy LR (x pi_mult)
 # --ckpt_light: one background writer; a failed write is re-raised in the training loop (or at the end), at most 2 queued
@@ -1076,6 +1088,8 @@ for it in range(start_it, args.iterations):
         extra = [lr * pi_mult, float(pi_mult), int(NONFINITE)] if LOG_EXTRA else []
         if args.tactile_gru:
             extra.append(mean(agg["aux"]))
+        if args.reward_term_log:
+            extra.extend(mean(stats[name]) for name in REWARD_TERM_NAMES)
         log_f.write(",".join(f"{x:.6g}" if isinstance(x, float) else str(x) for x in row + extra) + "\n")
         deadline = args.lr_decay_by > 0 and it + 1 >= args.lr_decay_by
         if args.lr_decay_ret > 0 and DECAY_AT[0] is None and (row[12] >= args.lr_decay_ret or deadline):
