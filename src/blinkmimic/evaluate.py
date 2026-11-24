@@ -40,6 +40,11 @@ parser.add_argument("--repeats", type=int, default=1, help="rollouts per clip")
 parser.add_argument("--seed", type=int, default=0)
 args = parser.parse_args()
 
+# Frozen dynamic-object task-success thresholds. These are deliberately separate
+# from the original robot tracking termination and reward score.
+OBJECT_POS_SUCCESS_M = 0.10
+OBJECT_ROT_SUCCESS_DEG = 30.0
+
 if args.object_mjcf and args.object_mjcf_dir:
     raise ValueError("pass either --object_mjcf or --object_mjcf_dir, not both")
 if args.dynamic_object and not (args.object_mjcf or args.object_mjcf_dir):
@@ -59,6 +64,7 @@ from blinkmimic.mdp import MAX_STEP_REWARD, MDP
 from blinkmimic.motion import MotionLib
 from blinkmimic.networks import Policy, policy_kwargs
 from blinkmimic.robot import RobotSpec, get_robot
+from blinkmimic.rotations import mat_to_quat
 
 
 def transfer_dr(target: RobotSpec, source: RobotSpec, parts: str = "all") -> RobotSpec:
@@ -130,6 +136,20 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
     hist = None
     tactile_hist = None
     traj = {"root_p": [], "root_quat": [], "q": [], "f": [], "alive": []}
+    dynamic_object_eval = bool(args.dynamic_object and env.objects and motion.object_p is not None)
+    object_failed = torch.zeros(N, dtype=torch.bool, device=dev)
+    object_max_pos = torch.zeros(N, device=dev)
+    object_max_rot = torch.zeros(N, device=dev)
+    object_rot_threshold_rad = torch.deg2rad(torch.tensor(OBJECT_ROT_SUCCESS_DEG, device=dev))
+    if record and dynamic_object_eval:
+        traj["object_pos_error"] = []
+        traj["object_rot_error"] = []
+
+    def active_object_q() -> torch.Tensor:
+        q_all = torch.stack([env.sim.data.qpos[:, obj.indexing.free_joint_q_adr] for obj in env.objects], 1)
+        gather = env.active_object_index.view(N, 1, 1).expand(-1, 1, 7)
+        return q_all.gather(1, gather).squeeze(1)
+
     while not bool(env.done_eval.all()):
         S = env.state()
         o = env.observe()
@@ -142,9 +162,22 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
             context = None
         a = pi(hist, motion.goal(env.f, K), context=context)
         alive = ~env.done_eval.clone()
+        if dynamic_object_eval:
+            # Tracking termination and task success are separate. A hand can keep
+            # tracking its reference after a dynamic object has already fallen.
+            object_q = active_object_q()
+            ref_object_p = motion.object_p[env.f] + env.scene.env_origins
+            ref_object_q = mat_to_quat(motion.object_R[env.f])
+            pos_error = torch.linalg.vector_norm(object_q[:, :3] - ref_object_p, dim=-1)
+            quat_dot = torch.abs((object_q[:, 3:7] * ref_object_q).sum(-1)).clamp(0.0, 1.0)
+            rot_error = 2.0 * torch.acos(quat_dot)
+            object_max_pos = torch.maximum(object_max_pos, torch.where(alive, pos_error, 0.0))
+            object_max_rot = torch.maximum(object_max_rot, torch.where(alive, rot_error, 0.0))
+            object_failed |= alive & ((pos_error > OBJECT_POS_SUCCESS_M) | (rot_error > object_rot_threshold_rad))
+            if record:
+                traj["object_pos_error"].append(pos_error.cpu())
+                traj["object_rot_error"].append(rot_error.cpu())
         if record:
-            from blinkmimic.rotations import mat_to_quat
-
             traj["root_p"].append(S[0].cpu()), traj["root_quat"].append(mat_to_quat(S[1]).cpu())
             traj["q"].append(S[4].cpu()), traj["f"].append(env.f.cpu()), traj["alive"].append(alive.cpu())
         out = env.step(a)
@@ -155,15 +188,30 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
     norm = ret / ((clip_len - 1).float() * MAX_STEP_REWARD)
     norm_c = norm.view(args.repeats, C).mean(0)
     fail_c = env.failed_eval.view(args.repeats, C).float().mean(0)
+    object_fail_c = object_failed.view(args.repeats, C).float().mean(0) if dynamic_object_eval else torch.zeros(C, device=dev)
+    task_failed = env.failed_eval | object_failed
+    task_fail_c = task_failed.view(args.repeats, C).float().mean(0)
     res = {
         "norm_return": norm.mean().item(),
         "norm_return_framew": (ret.sum() / ((clip_len - 1).sum() * MAX_STEP_REWARD)).item(),
+        # Backward-compatible fields: these are tracking-only and do not imply task success.
         "n_failed": int(env.failed_eval.sum().item()),
         "fail_rate": env.failed_eval.float().mean().item(),
         "failed": [motion.names[i] for i in (fail_c > 0).nonzero().flatten().tolist()],
         "per_clip": {motion.names[i]: round(norm_c[i].item(), 4) for i in range(C)},
         "per_clip_fail_rate": {motion.names[i]: round(fail_c[i].item(), 3) for i in range(C) if fail_c[i] > 0},
+        "n_tracking_failed": int(env.failed_eval.sum().item()),
+        "n_object_failed": int(object_failed.sum().item()) if dynamic_object_eval else 0,
+        "n_task_failed": int(task_failed.sum().item()),
+        "task_success_rate": float((~task_failed).float().mean().item()),
+        "object_failed": [motion.names[i] for i in (object_fail_c > 0).nonzero().flatten().tolist()],
+        "task_failed": [motion.names[i] for i in (task_fail_c > 0).nonzero().flatten().tolist()],
     }
+    if dynamic_object_eval:
+        res["object_pos_threshold_m"] = OBJECT_POS_SUCCESS_M
+        res["object_rot_threshold_deg"] = OBJECT_ROT_SUCCESS_DEG
+        res["max_object_pos_error_m"] = float(object_max_pos.max().item())
+        res["max_object_rot_error_deg"] = float(torch.rad2deg(object_max_rot).max().item())
     if record:
         np.savez_compressed(record, names=np.array(motion.names), **{k: torch.stack(v).numpy() for k, v in traj.items()},
                             ref_root_p=motion.root_p.cpu().numpy(), ref_root_R=motion.root_R.cpu().numpy(), ref_q=motion.q.cpu().numpy(),
