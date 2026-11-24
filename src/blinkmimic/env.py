@@ -698,6 +698,32 @@ class TrackingSim:
             out["o"], out["obs_state"] = o, self.pipe.pack(o_state)
         if self.push_enabled:
             out["cut"] = done | self._push(done)
+        if self.allow_nonfinite_reset:
+            finite = torch.isfinite(out["r"]) & torch.isfinite(out["s"]).all(-1) & torch.isfinite(out["s1"]).all(-1)
+            for key in ("object_s", "object_s1", "tactile", "tactile1"):
+                if key in out:
+                    finite &= torch.isfinite(out[key]).all(-1)
+            bad = ~finite
+            if bool(bad.any()):
+                bad_ids = bad.nonzero(as_tuple=False).flatten()
+                bad_frames = f[bad_ids].clamp(max=self.motion.num_frames - 1).tolist()
+                bad_clip_indices = self.motion.clip_id[f[bad_ids].clamp(max=self.motion.num_frames - 1)].tolist()
+                bad_details = "; ".join(
+                    f"env={int(env_id)} frame={int(frame)} clip={self.motion.names[int(clip_index)]} "
+                    f"object={self.motion.clip_object_ids[int(clip_index)]}"
+                    for env_id, frame, clip_index in zip(bad_ids.tolist(), bad_frames, bad_clip_indices)
+                )
+                print(f"[nonfinite_reset] invalid transition before episode end: details=[{bad_details}]", flush=True)
+                safe_s = torch.nan_to_num(out["s"][bad_ids], nan=0.0, posinf=0.0, neginf=0.0)
+                out["s"][bad_ids] = safe_s
+                out["s1"][bad_ids] = safe_s
+                out["r"][bad_ids] = 0.0
+                for key in ("a", "a_prev", "xi", "object_s", "object_s1", "tactile", "tactile1"):
+                    if key in out:
+                        out[key][bad_ids] = torch.nan_to_num(out[key][bad_ids], nan=0.0, posinf=0.0, neginf=0.0)
+                out["term"][bad_ids] = True
+                out["done"][bad_ids] = True
+                out["cut"][bad_ids] = True
         # bookkeeping
         self.ep_disc_ret += (self.gamma ** ep_step.float()) * r
         self.ep_ret += r
