@@ -96,12 +96,19 @@ class MotionLib:
         else:
             self.object_p = self.object_R = None
         with torch.no_grad():
-            bp, bR, bv, bw = [], [], [], []
+            bp, bR, bv, bw, eval_site_p = [], [], [], [], []
             for s in range(0, self.num_frames, 65536):
                 e = min(s + 65536, self.num_frames)
                 out = kin.forward(self.root_p[s:e], self.root_R[s:e], self.root_v[s:e], self.root_w[s:e], self.q[s:e], self.qd[s:e])
                 bp.append(out[0]), bR.append(out[1]), bv.append(out[2]), bw.append(out[3])
+                if kin.evaluation_site_names:
+                    eval_site_p.append(kin.evaluation_sites(
+                        self.root_p[s:e], self.root_R[s:e], self.root_v[s:e], self.root_w[s:e], self.q[s:e], self.qd[s:e]
+                    ))
             self.body_p, self.body_R, self.body_v, self.body_w = torch.cat(bp), torch.cat(bR), torch.cat(bv), torch.cat(bw)
+            self.evaluation_site_p = torch.cat(eval_site_p) if eval_site_p else None
+        self.evaluation_tip_indices = kin.evaluation_tip_indices
+        self.evaluation_keypoint_indices = kin.evaluation_keypoint_indices
         # per-frame static goal parts: q, qd, root velocities in the root frame
         Rt = self.root_R.transpose(-1, -2)
         self.root_v_local = (Rt @ self.root_v.unsqueeze(-1)).squeeze(-1)

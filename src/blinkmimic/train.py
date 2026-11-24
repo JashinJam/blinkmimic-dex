@@ -133,6 +133,10 @@ parser.add_argument("--object_mjcf_dir", type=str, default=None,
                     help="directory containing <object_id>/.isaac_usd/blinkmimic_{dynamic,reference}.xml")
 parser.add_argument("--dynamic_object", action="store_true",
                     help="use a free-root collidable object and leave it to physics after reset")
+parser.add_argument("--task_object_fail_m", type=float, default=None,
+                    help="terminate a dynamic training episode when object translation error exceeds this metres")
+parser.add_argument("--task_object_fail_grace_steps", type=int, default=15,
+                    help="steps after reset before --task_object_fail_m can terminate an episode")
 parser.add_argument("--wm_object_state", action="store_true",
                     help="give the training world model and critic a privileged dynamic-object state slot; the Actor remains object-blind")
 parser.add_argument("--tactile_gru", action="store_true",
@@ -156,6 +160,10 @@ if args.object_mjcf and args.object_mjcf_dir:
     raise ValueError("pass either --object_mjcf or --object_mjcf_dir, not both")
 if args.dynamic_object and not (args.object_mjcf or args.object_mjcf_dir):
     raise ValueError("--dynamic_object requires --object_mjcf or --object_mjcf_dir")
+if args.task_object_fail_m is not None and (not args.dynamic_object or args.task_object_fail_m <= 0):
+    raise ValueError("--task_object_fail_m requires --dynamic_object and a positive threshold")
+if args.task_object_fail_grace_steps < 0:
+    raise ValueError("--task_object_fail_grace_steps must be non-negative")
 if args.dynamic_object and args.object_rel_reward and not args.wm_object_state:
     raise ValueError("--object_rel_reward currently compares against the recorded object reference; leave it at 0 for dynamic runs")
 if args.wm_object_state and not args.dynamic_object:
@@ -614,7 +622,9 @@ if object_enabled and (args.collect_graph or args.reset_masked):
     raise ValueError("object MJCFs currently require eager collection and eager resets")
 env = TrackingSim(sim_cfg, args.num_envs, robot, motion, mdp, dev, gamma=args.gamma, fail_reset=args.fail_reset,
                   bin_fix=args.bin_fix, object_mjcf=args.object_mjcf, dynamic_object=args.dynamic_object,
-                  object_mjcfs=object_mjcfs, allow_nonfinite_reset=args.nonfinite_reset)
+                  object_mjcfs=object_mjcfs, allow_nonfinite_reset=args.nonfinite_reset,
+                  task_object_fail_m=args.task_object_fail_m,
+                  task_object_fail_grace_steps=args.task_object_fail_grace_steps)
 if INIT_BINS is not None:  # --resume: the checkpoint's reset-sampler statistics (episodes already running keep their start)
     env.bin_G.copy_(INIT_BINS["bin_G"]), env.bin_fail.copy_(INIT_BINS["bin_fail"]), env.bin_w_avg.copy_(INIT_BINS["bin_w_avg"])
 buffer = ReplayBuffer(args.buffer_steps, args.num_envs, dev, J, layout.dim,
@@ -651,14 +661,15 @@ def _collect_core():
     # the simulator wrapper rebinds these per step: copy them back into the static tensors the graph reads
     CG["f"].copy_(env.f), CG["ep_step"].copy_(env.ep_step), CG["a_prev"].copy_(env.a_prev)
     env.f, env.ep_step, env.a_prev = CG["f"], CG["ep_step"], CG["a_prev"]
-    core = {"done": out["done"], "term": out["term"], "f": out["f"], "r_mean": out["r"].mean() / 0.1}
+    core = {"done": out["done"], "term": out["term"], "task_object_fail": out["task_object_fail"],
+            "f": out["f"], "r_mean": out["r"].mean() / 0.1}
     if args.reset_masked:  # the episode ends in the graph too (reset_masked writes f, ep_step, a_prev in place)
         out = env.step_tail_masked(out)
         n = out["n_done"]
         nan = torch.full((), float("nan"), device=dev)
         core.update(ep_len=torch.where(n > 0, out["ep_len_sum"] / n.clamp(min=1), nan),
                     ep_ret=torch.where(n > 0, out["ep_ret_norm_sum"] / n.clamp(min=1), nan),
-                    term_sum=out["term"].float().sum(), done_sum=n)  # fmt: skip
+                    term_sum=out["term"].float().sum(), task_fail_sum=out["task_object_fail"].float().sum(), done_sum=n)  # fmt: skip
     return core
 
 
@@ -712,7 +723,8 @@ def collect(n_steps: int, stats: dict):
             sim_steps += args.num_envs
             stats["r"].append(core["r_mean"].clone())
             if args.reset_masked:  # every step appends; steps without an ended episode carry NaN means (skipped in the log)
-                for k_s, k_c in (("ep_len", "ep_len"), ("ep_ret", "ep_ret"), ("term", "term_sum"), ("done", "done_sum")):
+                for k_s, k_c in (("ep_len", "ep_len"), ("ep_ret", "ep_ret"), ("term", "term_sum"),
+                                 ("task_fail", "task_fail_sum"), ("done", "done_sum")):
                     stats[k_s].append(core[k_c].clone())
                 continue
             out = env.step_tail({"done": core["done"], "term": core["term"], "f": core["f"]})
@@ -720,6 +732,7 @@ def collect(n_steps: int, stats: dict):
                 stats["ep_len"].append(out["ep_len"].mean())
                 stats["ep_ret"].append(out["ep_ret_norm"].mean())
                 stats["term"].append(core["term"].float().sum())
+                stats["task_fail"].append(core["task_object_fail"].float().sum())
                 stats["done"].append(core["done"].float().sum())
         return
     for _ in range(n_steps):
@@ -750,6 +763,7 @@ def collect(n_steps: int, stats: dict):
             stats["ep_len"].append(out["ep_len"].mean())
             stats["ep_ret"].append(out["ep_ret_norm"].mean())
             stats["term"].append(out["term"].float().sum())
+            stats["task_fail"].append(out["task_object_fail"].float().sum())
             stats["done"].append(out["done"].float().sum())
 
 if GRAPH:
@@ -778,7 +792,9 @@ if EPROBE:
     EP_PI = copy.deepcopy(pi_avg.module) if args.eprobe_async else pi_avg.module  # sweep policy (async: a snapshot)
     EP_SIDE, EP_ASYNC, ITER_NOW = (torch.cuda.Stream() if args.eprobe_async else None), {}, [0]
     penv = TrackingSim(make_sim(robot, object_count=object_count), P_EP, robot, motion, mdp, dev, eval_mode=True, randomize=False, reset_noise=False,
-                       object_mjcf=args.object_mjcf, dynamic_object=args.dynamic_object, object_mjcfs=object_mjcfs)
+                       object_mjcf=args.object_mjcf, dynamic_object=args.dynamic_object, object_mjcfs=object_mjcfs,
+                       task_object_fail_m=args.task_object_fail_m,
+                       task_object_fail_grace_steps=args.task_object_fail_grace_steps)
     EP_FAIL = torch.zeros(motion.num_bins, device=dev)  # decayed counts of first failures per bin
     # bin b -> the next bin of the same clip (or itself at the clip end): walking it --eprobe_win times spreads a failure
     # weight back over the window before it
@@ -959,12 +975,12 @@ def eprobe_finish(it, lead, t0, fail_f):
     print(f"--eprobe it {it}: lead {lead} | {nf}/{P} failures {fl[:8]} | {time.time() - t0:.1f} s{lag}", flush=True)
 
 
-stats = {"r": [], "ep_len": [], "ep_ret": [], "term": [], "done": []}
+stats = {"r": [], "ep_len": [], "ep_ret": [], "term": [], "task_fail": [], "done": []}
 collect(args.warmup_steps, stats)  # the replay buffer is not checkpointed, so a resumed run refills it too
 log_path = os.path.join(args.log_dir, "train_log.csv")
 log_f = open(log_path, "a")
 if start_it == 0:
-    log_f.write("iteration,wall_h,sim_steps,wm_loss,wm_err8,pi_loss,v_loss,imag_rew,pi_gradnorm,imag_survival,sim_rew,ep_len,ep_ret_norm,term_frac,it_per_s,lr"
+    log_f.write("iteration,wall_h,sim_steps,wm_loss,wm_err8,pi_loss,v_loss,imag_rew,pi_gradnorm,imag_survival,sim_rew,ep_len,ep_ret_norm,term_frac,task_object_fail_frac,it_per_s,lr"
                 ",pi_lr,pi_mult,nonfinite" + (",tactile_aux_loss" if args.tactile_gru else "") + "\n")  # fmt: skip
     log_f.flush()
 LOG_EXTRA = "pi_lr" in open(log_path).readline()  # lr = base LR; pi_lr = policy LR (x pi_mult)
@@ -1042,8 +1058,10 @@ for it in range(start_it, args.iterations):
         t_log = time.time()
         wall_h = (time.time() - t_start) / 3600
         term_frac = float(sum(float(v) for v in stats["term"]) / max(sum(float(v) for v in stats["done"]), 1))
+        task_fail_frac = float(sum(float(v) for v in stats["task_fail"]) / max(sum(float(v) for v in stats["done"]), 1))
         row = [it + 1, wall_h, sim_steps, mean(agg["wm"]), mean(agg["wm8"]), mean(agg["pi"]), mean(agg["v"]), mean(agg["ir"]),
-               mean(agg["gn"]), mean(agg["surv"]), mean(stats["r"]), mean_nn(stats["ep_len"]), mean_nn(stats["ep_ret"]), term_frac, ips, lr]  # fmt: skip
+               mean(agg["gn"]), mean(agg["surv"]), mean(stats["r"]), mean_nn(stats["ep_len"]), mean_nn(stats["ep_ret"]),
+               term_frac, task_fail_frac, ips, lr]  # fmt: skip
         extra = [lr * pi_mult, float(pi_mult), int(NONFINITE)] if LOG_EXTRA else []
         if args.tactile_gru:
             extra.append(mean(agg["aux"]))
@@ -1056,7 +1074,7 @@ for it in range(start_it, args.iterations):
         log_f.flush()
         aux_text = f" aux {mean(agg['aux']):.4f}" if args.tactile_gru else ""
         print(f"it {it + 1} | {wall_h:.3f} h | wm {row[3]:.4f} e8 {row[4]:.4f} | pi {row[5]:.3f} v {row[6]:.4f} imag_r {row[7]:.3f} surv {row[9]:.3f}{aux_text} "
-              f"| sim_r {row[10]:.3f} ep_len {row[11]:.1f} ep_ret {row[12]:.3f} term {term_frac:.2f} | {ips:.2f} it/s", flush=True)  # fmt: skip
+              f"| sim_r {row[10]:.3f} ep_len {row[11]:.1f} ep_ret {row[12]:.3f} term {term_frac:.2f} task_fail {task_fail_frac:.2f} | {ips:.2f} it/s", flush=True)  # fmt: skip
         stats = {k: [] for k in stats}
         agg = {k: [] for k in agg}
     wall = time.time() - t_start

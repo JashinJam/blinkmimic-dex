@@ -38,12 +38,20 @@ parser.add_argument("--dr_parts", type=str, default="all", choices=["all", "dyna
                     help="with --dr_from: take only its simulator randomization or only its sensing")
 parser.add_argument("--repeats", type=int, default=1, help="rollouts per clip")
 parser.add_argument("--seed", type=int, default=0)
+parser.add_argument("--success_criterion", choices=("mt", "obj"), default="mt",
+                    help="strict MT uses object, fingertip, and hand-keypoint means; obj reports the object-only criterion")
+parser.add_argument("--mt_grace_steps", type=int, default=15,
+                    help="steps skipped before strict metrics and early object failure are accumulated")
+parser.add_argument("--object_early_fail_m", type=float, default=0.20,
+                    help="object translation error that records an early task failure")
 args = parser.parse_args()
 
 # Frozen dynamic-object task-success thresholds. These are deliberately separate
 # from the original robot tracking termination and reward score.
-OBJECT_POS_SUCCESS_M = 0.10
+OBJECT_POS_SUCCESS_M = 0.03
 OBJECT_ROT_SUCCESS_DEG = 30.0
+TIP_SUCCESS_M = 0.06
+KEYPOINT_SUCCESS_M = 0.08
 
 if args.object_mjcf and args.object_mjcf_dir:
     raise ValueError("pass either --object_mjcf or --object_mjcf_dir, not both")
@@ -64,7 +72,7 @@ from blinkmimic.mdp import MAX_STEP_REWARD, MDP
 from blinkmimic.motion import MotionLib
 from blinkmimic.networks import Policy, policy_kwargs
 from blinkmimic.robot import RobotSpec, get_robot
-from blinkmimic.rotations import mat_to_quat
+from blinkmimic.rotations import mat_to_quat, mm3, mv3, yaw_mat
 
 
 def transfer_dr(target: RobotSpec, source: RobotSpec, parts: str = "all") -> RobotSpec:
@@ -137,10 +145,22 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
     tactile_hist = None
     traj = {"root_p": [], "root_quat": [], "q": [], "f": [], "alive": []}
     dynamic_object_eval = bool(args.dynamic_object and env.objects and motion.object_p is not None)
+    if args.success_criterion == "mt" and not dynamic_object_eval:
+        raise ValueError("strict MT evaluation requires --dynamic_object and object metadata in every motion clip")
+    strict_sites = motion.evaluation_site_p is not None and bool(motion.evaluation_tip_indices) and bool(motion.evaluation_keypoint_indices)
+    if args.success_criterion == "mt" and not strict_sites:
+        raise ValueError(f"{robot.name} does not define evaluation fingertip and keypoint sites")
     object_failed = torch.zeros(N, dtype=torch.bool, device=dev)
+    object_early_failed = torch.zeros(N, dtype=torch.bool, device=dev)
+    first_object_early_step = torch.full((N,), -1, dtype=torch.long, device=dev)
     object_max_pos = torch.zeros(N, device=dev)
     object_max_rot = torch.zeros(N, device=dev)
     object_rot_threshold_rad = torch.deg2rad(torch.tensor(OBJECT_ROT_SUCCESS_DEG, device=dev))
+    metric_count = torch.zeros(N, device=dev)
+    object_pos_sum = torch.zeros(N, device=dev)
+    object_rot_sum = torch.zeros(N, device=dev)
+    tip_sum = torch.zeros(N, device=dev)
+    keypoint_sum = torch.zeros(N, device=dev)
     if record and dynamic_object_eval:
         traj["object_pos_error"] = []
         traj["object_rot_error"] = []
@@ -150,23 +170,50 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
         gather = env.active_object_index.view(N, 1, 1).expand(-1, 1, 7)
         return q_all.gather(1, gather).squeeze(1)
 
-    def check_object_error(frames: torch.Tensor, alive: torch.Tensor, save: bool = False) -> None:
-        """Accumulate task failure separately from the robot tracking termination."""
-        if not dynamic_object_eval:
-            return
+    def anchored_reference(points: torch.Tensor, frames: torch.Tensor, S) -> torch.Tensor:
+        """Anchor reference hand sites to the current root using the same convention as the reward."""
+        p, R = S[0], S[1]
+        rp, rR = motion.root_p[frames], motion.root_R[frames]
+        dR = yaw_mat(mm3(R, rR.transpose(-1, -2)))
+        anchor = torch.cat((p[..., :2], rp[..., 2:3]), -1)
+        return anchor.unsqueeze(-2) + mv3(dR.unsqueeze(-3), points[frames] - rp.unsqueeze(-2))
+
+    def accumulate_metrics(frames: torch.Tensor, alive: torch.Tensor, step_index: torch.Tensor,
+                           S, save: bool = False) -> None:
+        """Accumulate post-grace clip means and the separate 20 cm early-failure flag."""
         frames = frames.clamp(max=motion.num_frames - 1)
-        object_q = active_object_q()
-        ref_object_p = motion.object_p[frames] + env.scene.env_origins
-        ref_object_q = mat_to_quat(motion.object_R[frames])
-        pos_error = torch.linalg.vector_norm(object_q[:, :3] - ref_object_p, dim=-1)
-        quat_dot = torch.abs((object_q[:, 3:7] * ref_object_q).sum(-1)).clamp(0.0, 1.0)
-        rot_error = 2.0 * torch.acos(quat_dot)
-        object_max_pos.copy_(torch.maximum(object_max_pos, torch.where(alive, pos_error, 0.0)))
-        object_max_rot.copy_(torch.maximum(object_max_rot, torch.where(alive, rot_error, 0.0)))
-        object_failed.logical_or_(alive & ((pos_error > OBJECT_POS_SUCCESS_M) | (rot_error > object_rot_threshold_rad)))
-        if save:
-            traj["object_pos_error"].append(pos_error.cpu())
-            traj["object_rot_error"].append(rot_error.cpu())
+        valid = alive & (step_index >= args.mt_grace_steps)
+        if dynamic_object_eval:
+            object_q = active_object_q()
+            ref_object_p = motion.object_p[frames] + env.scene.env_origins
+            ref_object_q = mat_to_quat(motion.object_R[frames])
+            pos_error = torch.linalg.vector_norm(object_q[:, :3] - ref_object_p, dim=-1)
+            quat_dot = torch.abs((object_q[:, 3:7] * ref_object_q).sum(-1)).clamp(0.0, 1.0)
+            rot_error = 2.0 * torch.acos(quat_dot)
+            object_max_pos.copy_(torch.maximum(object_max_pos, torch.where(alive, pos_error, 0.0)))
+            object_max_rot.copy_(torch.maximum(object_max_rot, torch.where(alive, rot_error, 0.0)))
+            early = valid & (pos_error > args.object_early_fail_m)
+            first_object_early_step.copy_(torch.where(
+                (first_object_early_step < 0) & early, step_index.long(), first_object_early_step
+            ))
+            object_early_failed.logical_or_(early)
+            object_pos_sum.add_(torch.where(valid, pos_error, 0.0))
+            object_rot_sum.add_(torch.where(valid, rot_error, 0.0))
+            if save:
+                traj["object_pos_error"].append(pos_error.cpu())
+                traj["object_rot_error"].append(rot_error.cpu())
+        if strict_sites:
+            current_sites = kin.evaluation_sites(*S)
+            reference_sites = anchored_reference(motion.evaluation_site_p, frames, S)
+            tip_error = torch.linalg.vector_norm(
+                current_sites[:, motion.evaluation_tip_indices] - reference_sites[:, motion.evaluation_tip_indices], dim=-1
+            ).mean(-1)
+            keypoint_error = torch.linalg.vector_norm(
+                current_sites[:, motion.evaluation_keypoint_indices] - reference_sites[:, motion.evaluation_keypoint_indices], dim=-1
+            ).mean(-1)
+            tip_sum.add_(torch.where(valid, tip_error, 0.0))
+            keypoint_sum.add_(torch.where(valid, keypoint_error, 0.0))
+        metric_count.add_(valid.float())
 
     while not bool(env.done_eval.all()):
         S = env.state()
@@ -180,27 +227,58 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
             context = None
         a = pi(hist, motion.goal(env.f, K), context=context)
         alive = ~env.done_eval.clone()
-        # The rollout remains intact for tracking diagnostics. A tolerance breach
-        # is recorded as task failure even though the tracking policy may continue.
-        check_object_error(env.f, alive, save=bool(record))
+        accumulate_metrics(env.f, alive, steps, S, save=bool(record))
         if record:
             traj["root_p"].append(S[0].cpu()), traj["root_quat"].append(mat_to_quat(S[1]).cpu())
             traj["q"].append(S[4].cpu()), traj["f"].append(env.f.cpu()), traj["alive"].append(alive.cpu())
         out = env.step(a)
         ret += torch.where(alive, out["r"], 0.0)
         steps += alive.float()
+        # Include the final post-step state, which has no subsequent loop iteration.
+        finished = alive & env.done_eval.clone()
+        if bool(finished.any()):
+            accumulate_metrics(env.f.clone(), finished, steps, env.state())
         env.f = torch.minimum(env.f, clip_end - 1)  # finished clips keep stepping; keep f+1 in range
-        # Check the post-step state too, including the final frame where no next
-        # loop iteration would otherwise inspect the dropped object.
-        check_object_error(env.f, alive)
     clip_len = motion.clip_len[clip_of]
     norm = ret / ((clip_len - 1).float() * MAX_STEP_REWARD)
     norm_c = norm.view(args.repeats, C).mean(0)
     fail_c = env.failed_eval.view(args.repeats, C).float().mean(0)
-    object_fail_c = object_failed.view(args.repeats, C).float().mean(0) if dynamic_object_eval else torch.zeros(C, device=dev)
-    task_failed = env.failed_eval | object_failed
+    count_safe = metric_count.clamp_min(1.0)
+    object_pos_mean = object_pos_sum / count_safe
+    object_rot_mean = object_rot_sum / count_safe
+    tip_mean = tip_sum / count_safe
+    keypoint_mean = keypoint_sum / count_safe
+    valid_metrics = metric_count > 0
+    object_ok = dynamic_object_eval & valid_metrics & ~object_early_failed \
+        & (object_pos_mean <= OBJECT_POS_SUCCESS_M) & (object_rot_mean <= object_rot_threshold_rad)
+    mt_ok = object_ok & ~env.failed_eval & (tip_mean <= TIP_SUCCESS_M) & (keypoint_mean <= KEYPOINT_SUCCESS_M)
+    selected_ok = mt_ok if args.success_criterion == "mt" else object_ok
+    object_failed = ~object_ok
+    object_fail_c = object_failed.view(args.repeats, C).float().mean(0)
+    task_failed = ~selected_ok
     task_fail_c = task_failed.view(args.repeats, C).float().mean(0)
+    mt_c = mt_ok.view(args.repeats, C).float().mean(0)
+    obj_c = object_ok.view(args.repeats, C).float().mean(0)
+    early_steps_c = first_object_early_step.view(args.repeats, C)
+    clip_metrics = {
+        motion.names[i]: {
+            "object_pos_m": float(object_pos_mean.view(args.repeats, C)[:, i].mean().item()),
+            "object_rot_deg": float(torch.rad2deg(object_rot_mean.view(args.repeats, C)[:, i]).mean().item()),
+            "tip_m": float(tip_mean.view(args.repeats, C)[:, i].mean().item()),
+            "keypoint_m": float(keypoint_mean.view(args.repeats, C)[:, i].mean().item()),
+            "mt_rate": float(mt_c[i].item()),
+            "mt_obj_rate": float(obj_c[i].item()),
+            "early_fail": bool(object_early_failed.view(args.repeats, C)[:, i].any().item()),
+            "early_fail_step": (
+                int(early_steps_c[:, i][early_steps_c[:, i] >= 0].min().item())
+                if bool((early_steps_c[:, i] >= 0).any()) else None
+            ),
+        }
+        for i in range(C)
+    }
     res = {
+        "success_criterion": args.success_criterion,
+        "mt_grace_steps": args.mt_grace_steps,
         "norm_return": norm.mean().item(),
         "norm_return_framew": (ret.sum() / ((clip_len - 1).sum() * MAX_STEP_REWARD)).item(),
         # Backward-compatible fields: these are tracking-only and do not imply task success.
@@ -213,12 +291,21 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
         "n_object_failed": int(object_failed.sum().item()) if dynamic_object_eval else 0,
         "n_task_failed": int(task_failed.sum().item()),
         "task_success_rate": float((~task_failed).float().mean().item()),
+        "sr_mt": float(mt_ok.float().mean().item()),
+        "sr_mt_obj": float(object_ok.float().mean().item()),
         "object_failed": [motion.names[i] for i in (object_fail_c > 0).nonzero().flatten().tolist()],
         "task_failed": [motion.names[i] for i in (task_fail_c > 0).nonzero().flatten().tolist()],
+        "object_early_failed": [motion.names[i] for i in (object_early_failed.view(args.repeats, C).any(0)).nonzero().flatten().tolist()],
+        "per_clip_mt_rate": {motion.names[i]: round(mt_c[i].item(), 3) for i in range(C)},
+        "per_clip_mt_obj_rate": {motion.names[i]: round(obj_c[i].item(), 3) for i in range(C)},
+        "per_clip_metrics": clip_metrics,
     }
     if dynamic_object_eval:
         res["object_pos_threshold_m"] = OBJECT_POS_SUCCESS_M
         res["object_rot_threshold_deg"] = OBJECT_ROT_SUCCESS_DEG
+        res["object_early_fail_m"] = args.object_early_fail_m
+        res["tip_threshold_m"] = TIP_SUCCESS_M
+        res["keypoint_threshold_m"] = KEYPOINT_SUCCESS_M
         res["max_object_pos_error_m"] = float(object_max_pos.max().item())
         res["max_object_rot_error_deg"] = float(torch.rad2deg(object_max_rot).max().item())
     if record:
@@ -239,12 +326,15 @@ if args.ckpt:
         tag = f"dr-{args.dr_from or 'none'}{'' if args.dr_parts == 'all' else '-' + args.dr_parts}_x{args.repeats}"
         json.dump(res, open(args.ckpt.replace(".pt", f"_eval_{tag}.json"), "w"), indent=1)
     sys.exit(0)
-out_csv = os.path.join(args.run_dir, "eval.csv")
+out_csv = os.path.join(args.run_dir, "strict_eval.csv")
 done = set()
 if os.path.exists(out_csv):
     done = {int(l.split(",")[0]) for l in open(out_csv).read().strip().splitlines()[1:]}
 else:
-    open(out_csv, "w").write("iteration,train_wall_h,saved_at,eval_at,norm_return,norm_return_framew,n_failed,n_task_failed,task_success_rate,failed,task_failed\n")
+    open(out_csv, "w").write(
+        "iteration,train_wall_h,saved_at,eval_at,norm_return,norm_return_framew,n_failed,n_task_failed,"
+        "task_success_rate,sr_mt,sr_mt_obj,failed,task_failed,object_early_failed\n"
+    )
 while True:
     ckpts = sorted(glob.glob(os.path.join(args.run_dir, "ckpt_*.pt")))[:: args.every]
     todo = [c for c in ckpts if int(os.path.basename(c)[5:11]) not in done]
@@ -255,7 +345,8 @@ while True:
         res = evaluate(env, ck)
         line = (f"{it},{ck['wall_time'] / 3600:.4f},{ck['saved_at']},{time.strftime('%Y-%m-%d %H:%M:%S')},"
                 f"{res['norm_return']:.4f},{res['norm_return_framew']:.4f},{res['n_failed']},{res['n_task_failed']},"
-                f"{res['task_success_rate']:.4f},{'|'.join(res['failed'])},{'|'.join(res['task_failed'])}\n")
+                f"{res['task_success_rate']:.4f},{res['sr_mt']:.4f},{res['sr_mt_obj']:.4f},"
+                f"{'|'.join(res['failed'])},{'|'.join(res['task_failed'])},{'|'.join(res['object_early_failed'])}\n")
         open(out_csv, "a").write(line)
         json.dump(res, open(c.replace(".pt", "_eval.json"), "w"), indent=1)
         print(f"[eval] it {it} ({ck['wall_time'] / 3600:.2f} h): norm return {res['norm_return']:.4f}, "

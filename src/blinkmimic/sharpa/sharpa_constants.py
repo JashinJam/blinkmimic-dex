@@ -34,6 +34,18 @@ TRACKED_BODIES = [
     "sharpa_root", "right_thumb_DP", "right_index_DP", "right_middle_DP", "right_ring_DP", "right_pinky_DP",
 ]  # fmt: skip
 
+FINGERS = ("thumb", "index", "middle", "ring", "pinky")
+EVALUATION_TIP_SITES = tuple(f"track_hand_right_{finger}_tip" for finger in FINGERS)
+# FlashDex's hand-joint metric averages one proximal and one distal point per finger.
+# Sharpa's pinky uses an MC link where the other fingers use MCP_VL.
+EVALUATION_KEYPOINT_SITES = (
+    "right_thumb_MCP_VL_site", "right_thumb_DP_site",
+    "right_index_MCP_VL_site", "right_index_DP_site",
+    "right_middle_MCP_VL_site", "right_middle_DP_site",
+    "right_ring_MCP_VL_site", "right_ring_DP_site",
+    "right_pinky_MC_site", "right_pinky_DP_site",
+)
+
 # (stiffness, effort limit, armature). The stiffness and effort values are copied
 # from the source XML position actuators. Damping uses its 0.9 source dampratio
 # against the joint armature as the first BlinkMimic actuator approximation.
@@ -132,6 +144,8 @@ SPEC = RobotSpec(
     load_motion=_load_npz,
     include_root_position_error=True,
     kinematic_root=True,
+    evaluation_tip_sites=EVALUATION_TIP_SITES,
+    evaluation_keypoint_sites=EVALUATION_KEYPOINT_SITES,
     njmax=800,
     nconmax=256,
 )

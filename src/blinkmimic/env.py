@@ -171,7 +171,8 @@ class TrackingSim:
                  device: str, gamma: float = 0.99, eval_mode: bool = False, max_episode_steps: int = 500,
                  reset_noise: bool = True, randomize: bool | None = None, fail_reset: float = 0.0, bin_fix: bool = False,
                  object_mjcf: str | None = None, dynamic_object: bool = False,
-                 object_mjcfs: dict[str, str] | None = None, allow_nonfinite_reset: bool = False):  # fmt: skip
+                 object_mjcfs: dict[str, str] | None = None, allow_nonfinite_reset: bool = False,
+                 task_object_fail_m: float | None = None, task_object_fail_grace_steps: int = 15):  # fmt: skip
         """``randomize`` (default: not eval_mode) switches domain randomization, observation noise and
         delay, and pushes; ``eval_mode`` switches evaluation bookkeeping (no auto-reset, episode starts
         exactly on the reference)."""
@@ -192,6 +193,10 @@ class TrackingSim:
         self.object = self.objects[0] if len(self.objects) == 1 else None
         self.dynamic_object = bool(dynamic_object)
         self.allow_nonfinite_reset = bool(allow_nonfinite_reset)
+        self.task_object_fail_m = task_object_fail_m
+        self.task_object_fail_grace_steps = int(task_object_fail_grace_steps)
+        if self.task_object_fail_m is not None and (not self.dynamic_object or not self.objects):
+            raise ValueError("task_object_fail_m requires a dynamic object")
         # Contact channels are fixed from the compiled model.  The deployed tactile branch only
         # observes whether each hand region touches an active object during the control step.
         self._tactile_geom_channel = torch.full((self.sim.mj_model.ngeom,), -1, dtype=torch.long, device=device)
@@ -391,6 +396,21 @@ class TrackingSim:
         rel_w = mv3(Rt, object_w - robot_w)
         active = torch.ones((self.N, 1), device=self.device, dtype=rel_p.dtype)
         return torch.cat((rel_p, rel_rot, rel_v, rel_w, active), -1)
+
+    def object_pose_error(self, frames: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """World-frame dynamic-object position and rotation error against reference frames."""
+        if not self.objects or not self.dynamic_object or self.motion.object_p is None:
+            raise ValueError("object_pose_error requires a dynamic object and object motion metadata")
+        object_q_all = torch.stack([self.sim.data.qpos[:, obj.indexing.free_joint_q_adr] for obj in self.objects], 1)
+        gather = self.active_object_index.view(self.N, 1, 1).expand(-1, 1, 7)
+        object_q = object_q_all.gather(1, gather).squeeze(1)
+        frames = frames.clamp(max=self.motion.num_frames - 1)
+        ref_p = self.motion.object_p[frames] + self.scene.env_origins
+        ref_q = mat_to_quat(self.motion.object_R[frames])
+        pos_error = torch.linalg.vector_norm(object_q[:, :3] - ref_p, dim=-1)
+        quat_dot = torch.abs((object_q[:, 3:7] * ref_q).sum(-1)).clamp(0.0, 1.0)
+        rot_error = 2.0 * torch.acos(quat_dot)
+        return pos_error, rot_error
 
     def tactile_obs(self) -> torch.Tensor:
         """Return binary object-contact channels for the current simulator state.
@@ -682,12 +702,18 @@ class TrackingSim:
             self._write_object_pose(f1, torch.arange(self.N, device=self.device))
         r, terms = self.mdp.reward(S1, f1, a, a_prev, terms=True, object_state=object_s1)
         term = self.mdp.termination(S1, f1)
+        task_object_fail = torch.zeros_like(term)
+        if self.task_object_fail_m is not None:
+            pos_error, _ = self.object_pose_error(f1)
+            task_object_fail = (ep_step + 1 >= self.task_object_fail_grace_steps) & (pos_error > self.task_object_fail_m)
+            term = term | task_object_fail
         clip_end = self.motion.clip_end[self.motion.clip_id[f]]
         timeout = (f1 >= clip_end) | (ep_step + 1 >= self.max_episode_steps)
         done = term | timeout
         out = {
             "s": flatten_state(S), "a": a.clone(), "a_prev": a_prev, "f": f, "s1": flatten_state(S1), "r": r,
             "term": term, "done": done, "ep_step": ep_step, "xi": xi, "terms": terms, "cut": done,
+            "task_object_fail": task_object_fail,
         }  # fmt: skip
         if self.dynamic_object:
             out["object_s"] = object_s

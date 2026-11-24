@@ -59,6 +59,10 @@ class RobotSpec:
     njmax: int = 500
     nconmax: int = 128
     """MuJoCo-Warp constraint / contact capacity per world."""
+    evaluation_tip_sites: tuple[str, ...] = ()
+    """Named MJCF sites used for the five-fingertip tracking metric, in fixed finger order."""
+    evaluation_keypoint_sites: tuple[str, ...] = ()
+    """Named MJCF sites used for the proximal+distal hand-keypoint metric."""
 
     @property
     def num_joints(self) -> int:
