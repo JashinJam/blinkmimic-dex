@@ -51,6 +51,8 @@ parser.add_argument("--pi_ema", type=float, default=0.0,
 parser.add_argument("--warmup_steps", type=int, default=64, help="sim steps before any update")
 parser.add_argument("--contact_reward", type=float, default=0.0,
                     help="weight of the contact-matching / anti-slip reward term in imagination (evaluation reward unchanged)")
+parser.add_argument("--reward_profile", type=str, default="blinkmimic", choices=["blinkmimic", "wuji_v1"],
+                    help="analytic reward profile. blinkmimic is the baseline; wuji_v1 is an isolated hand-object A/B")
 # ---- method changes of this release (defaults = SuperMimic baseline; scripts/train.sh sets the released recipe) ----
 parser.add_argument("--wm_structured", action="store_true",
                     help="semi-implicit world model: velocity increments + position corrections on top of the trapezoidal drift")
@@ -166,6 +168,10 @@ if args.task_object_fail_grace_steps < 0:
     raise ValueError("--task_object_fail_grace_steps must be non-negative")
 if args.dynamic_object and args.object_rel_reward and not args.wm_object_state:
     raise ValueError("--object_rel_reward currently compares against the recorded object reference; leave it at 0 for dynamic runs")
+if args.reward_profile == "wuji_v1" and args.object_rel_reward:
+    raise ValueError("--reward_profile wuji_v1 cannot be combined with --object_rel_reward")
+if args.reward_profile == "wuji_v1" and args.dynamic_object and not args.wm_object_state:
+    raise ValueError("--reward_profile wuji_v1 with dynamic objects requires --wm_object_state")
 if args.wm_object_state and not args.dynamic_object:
     raise ValueError("--wm_object_state requires --dynamic_object")
 if args.tactile_gru:
@@ -210,7 +216,7 @@ object_mjcfs = resolve_object_mjcfs(args.object_mjcf_dir, motion.clip_object_ids
 object_enabled = args.object_mjcf is not None or object_mjcfs is not None
 layout = XiLayout(robot, dev)
 normalize_xi = layout.normalize
-reward_cfg = RewardCfg(w_object_rel=args.object_rel_reward, object_rel_std=args.object_rel_std)
+reward_cfg = RewardCfg(profile=args.reward_profile, w_object_rel=args.object_rel_reward, object_rel_std=args.object_rel_std)
 mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), layout.dim, robot.sensing,
           cfg=reward_cfg, include_root_position_error=robot.include_root_position_error)
 pipe = ObsPipeline(robot, mdp, layout, dev, PHYSICS_DT)

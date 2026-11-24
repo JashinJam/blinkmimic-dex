@@ -12,7 +12,7 @@ import torch
 
 from .kinematics import Kinematics
 from .motion import CONTROL_DT, MotionLib
-from .rotations import mat_to_6d, mm3, mv3, quat_to_mat, mat_to_quat, rot_angle_sq, yaw_mat
+from .rotations import mat_to_6d, mm3, mv3, quat_to_mat, mat_to_quat, rot_angle_sq, so3_exp, yaw_mat
 from .sensing import SensingCfg, obs_noise
 
 
@@ -38,6 +38,9 @@ MAX_STEP_REWARD = (4 * 1.0 + 2 * 0.5) * CONTROL_DT
 
 @dataclass
 class RewardCfg:
+    # ``blinkmimic`` is the released analytic reward. ``wuji_v1`` is an
+    # isolated hand-object A/B profile and is never selected implicitly.
+    profile: str = "blinkmimic"
     body_pos_std: float = 0.3
     body_ori_std: float = 0.4
     body_linvel_std: float = 1.0
@@ -51,6 +54,13 @@ class RewardCfg:
     soft_limit_factor: float = 0.9
     term_height: float = 0.25
     term_tilt: float = 0.8
+    wuji_object_pose_weight: float = 0.4
+    wuji_hand_object_weight: float = 0.4
+    wuji_hand_tracking_weight: float = 0.2
+    wuji_action_smooth_weight: float = -0.05
+    wuji_object_pos_std: float = 0.03
+    wuji_object_rot_std: float = 0.5235987755982988  # 30 degrees in radians
+    wuji_hand_tracking_std: float = 0.08
 
 
 def flatten_state(S) -> torch.Tensor:
@@ -154,8 +164,54 @@ class MDP:
         )
         r_rate = ((a - a_prev) ** 2).sum(-1)
         r_lim = (torch.relu(q - self.soft_hi) + torch.relu(self.soft_lo - q)).sum(-1)
-        r = (r_track + c.w_action_rate * r_rate + c.w_joint_limit * r_lim) * CONTROL_DT
+        if c.profile == "wuji_v1":
+            if m.object_p is None or m.object_R is None:
+                raise ValueError("wuji_v1 requires motion files with object_pos/object_quat_wxyz")
+            if object_state is not None:
+                if object_state.shape[-1] < 6:
+                    raise ValueError("wuji_v1 object_state must contain relative position and rotation")
+                # The privileged slot is expressed in the current robot-root frame.
+                # Reconstruct the world pose only inside the reward. The causal Actor
+                # receives neither this pose nor the derived error.
+                cur_obj_p = p + mv3(R, object_state[..., :3])
+                cur_obj_R = mm3(R, so3_exp(object_state[..., 3:6]))
+            else:
+                cur_obj_p, cur_obj_R = m.object_p[f], m.object_R[f]
+            e_obj_pos = ((cur_obj_p - m.object_p[f]) ** 2).sum(-1)
+            e_obj_rot = rot_angle_sq(cur_obj_R, m.object_R[f])
+            r_obj_pose = 0.5 * (
+                torch.exp(-e_obj_pos / c.wuji_object_pos_std**2)
+                + torch.exp(-e_obj_rot / c.wuji_object_rot_std**2)
+            )
+
+            # Hand/object relation is measured in each frame's root coordinates,
+            # which removes global translation while retaining the grasp geometry.
+            if object_state is not None:
+                cur_obj_rel = object_state[..., :3]
+            else:
+                cur_obj_rel = mv3(R.transpose(-1, -2), m.object_p[f] - p)
+            hand_rel = mv3(R.transpose(-1, -2).unsqueeze(-3), bp[..., 1:, :] - p.unsqueeze(-2)) - cur_obj_rel.unsqueeze(-2)
+            ref_hand_rel = mv3(m.root_R[f].transpose(-1, -2).unsqueeze(-3),
+                               m.body_p[f][..., 1:, :] - m.object_p[f].unsqueeze(-2))
+            e_hand_object = ((hand_rel - ref_hand_rel) ** 2).sum(-1).mean(-1)
+            r_hand_object = torch.exp(-e_hand_object / c.object_rel_std**2)
+
+            # Track the non-root hand bodies in the same root-anchored convention
+            # used by the BlinkMimic reward, with the 8 cm keypoint scale used by MT.
+            e_hand_track = ((ref_bp[..., 1:, :] - bp[..., 1:, :]) ** 2).sum(-1).mean(-1)
+            r_hand_track = torch.exp(-e_hand_track / c.wuji_hand_tracking_std**2)
+            r_smooth = ((a - a_prev) ** 2).mean(-1)
+            r = (
+                c.wuji_object_pose_weight * r_obj_pose
+                + c.wuji_hand_object_weight * r_hand_object
+                + c.wuji_hand_tracking_weight * r_hand_track
+                + c.wuji_action_smooth_weight * r_smooth
+            ) * CONTROL_DT
+        else:
+            r = (r_track + c.w_action_rate * r_rate + c.w_joint_limit * r_lim) * CONTROL_DT
         if c.w_object_rel:
+            if c.profile == "wuji_v1":
+                raise ValueError("wuji_v1 and --object_rel_reward are mutually exclusive")
             if m.object_p is None:
                 raise ValueError("object-relative reward requires motion files with object_pos/object_quat_wxyz")
             if object_state is None:
@@ -193,6 +249,13 @@ class MDP:
             }
             if c.w_object_rel:
                 out["object_rel"] = e_obj
+            if c.profile == "wuji_v1":
+                out.update({
+                    "wuji_object_pose": r_obj_pose,
+                    "wuji_hand_object": r_hand_object,
+                    "wuji_hand_tracking": r_hand_track,
+                    "wuji_action_smooth": r_smooth,
+                })
             return r, out
         return r
 
