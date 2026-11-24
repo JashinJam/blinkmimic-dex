@@ -716,13 +716,22 @@ class TrackingSim:
             G = self.ep_disc_ret[ids] + boot
             if not bool(torch.isfinite(G).all()):
                 bad = ~torch.isfinite(G)
+                bad_ids = ids[bad]
+                bad_frames = f[bad_ids].clamp(max=self.motion.num_frames - 1).tolist()
+                bad_clip_indices = self.motion.clip_id[f[bad_ids].clamp(max=self.motion.num_frames - 1)].tolist()
+                bad_details = "; ".join(
+                    f"env={int(env_id)} frame={int(frame)} clip={self.motion.names[int(clip_index)]} "
+                    f"object={self.motion.clip_object_ids[int(clip_index)]}"
+                    for env_id, frame, clip_index in zip(bad_ids.tolist(), bad_frames, bad_clip_indices)
+                )
                 raise FloatingPointError(
                     "invalid episode return before reset statistics: "
                     f"bad={int(bad.sum())}/{len(G)} "
                     f"term_finite={bool(torch.isfinite(term[ids].float()).all())} "
                     f"ep_ret_finite={bool(torch.isfinite(self.ep_ret[ids]).all())} "
                     f"ep_disc_ret_finite={bool(torch.isfinite(self.ep_disc_ret[ids]).all())} "
-                    f"reward_finite={bool(torch.isfinite(out['r'][ids]).all())}"
+                    f"reward_finite={bool(torch.isfinite(out['r'][ids]).all())} "
+                    f"details=[{bad_details}]"
                 )
             b = self.start_bin[ids]
             if self.bin_fix:
