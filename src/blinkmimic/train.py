@@ -152,6 +152,8 @@ parser.add_argument("--object_rel_std", type=float, default=0.05,
                     help="standard deviation in metres for the hand-object relative-position reward")
 parser.add_argument("--wuji_reward_scale", type=float, default=5.0,
                     help="numerical scale for reward_profile=wuji_v1, relative to the released per-step reward")
+parser.add_argument("--wuji_action_smooth_weight", type=float, default=-0.05,
+                    help="Wuji action-smooth penalty coefficient; default matches the reported reward composition")
 parser.add_argument("--reward_term_log", action="store_true",
                     help="append raw Wuji reward-term means to train_log.csv for bounded reward diagnostics")
 parser.add_argument("--log_dir", type=str, default=os.path.join(REPO, "logs", "run"))
@@ -225,7 +227,8 @@ object_enabled = args.object_mjcf is not None or object_mjcfs is not None
 layout = XiLayout(robot, dev)
 normalize_xi = layout.normalize
 reward_cfg = RewardCfg(profile=args.reward_profile, w_object_rel=args.object_rel_reward,
-                       object_rel_std=args.object_rel_std, wuji_reward_scale=args.wuji_reward_scale)
+                       object_rel_std=args.object_rel_std, wuji_reward_scale=args.wuji_reward_scale,
+                       wuji_action_smooth_weight=args.wuji_action_smooth_weight)
 mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), layout.dim, robot.sensing,
           cfg=reward_cfg, include_root_position_error=robot.include_root_position_error)
 pipe = ObsPipeline(robot, mdp, layout, dev, PHYSICS_DT)
