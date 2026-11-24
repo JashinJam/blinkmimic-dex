@@ -150,6 +150,8 @@ parser.add_argument("--object_rel_reward", type=float, default=0.0,
                     help="dense hand-object relative-position reward weight used only during training")
 parser.add_argument("--object_rel_std", type=float, default=0.05,
                     help="standard deviation in metres for the hand-object relative-position reward")
+parser.add_argument("--wuji_reward_scale", type=float, default=5.0,
+                    help="numerical scale for reward_profile=wuji_v1, relative to the released per-step reward")
 parser.add_argument("--log_dir", type=str, default=os.path.join(REPO, "logs", "run"))
 parser.add_argument("--seed", type=int, default=0)
 parser.add_argument("--resume", type=str, default=None)
@@ -172,6 +174,8 @@ if args.reward_profile == "wuji_v1" and args.object_rel_reward:
     raise ValueError("--reward_profile wuji_v1 cannot be combined with --object_rel_reward")
 if args.reward_profile == "wuji_v1" and args.dynamic_object and not args.wm_object_state:
     raise ValueError("--reward_profile wuji_v1 with dynamic objects requires --wm_object_state")
+if args.reward_profile == "wuji_v1" and args.wuji_reward_scale <= 0:
+    raise ValueError("--wuji_reward_scale must be positive")
 if args.wm_object_state and not args.dynamic_object:
     raise ValueError("--wm_object_state requires --dynamic_object")
 if args.tactile_gru:
@@ -216,7 +220,8 @@ object_mjcfs = resolve_object_mjcfs(args.object_mjcf_dir, motion.clip_object_ids
 object_enabled = args.object_mjcf is not None or object_mjcfs is not None
 layout = XiLayout(robot, dev)
 normalize_xi = layout.normalize
-reward_cfg = RewardCfg(profile=args.reward_profile, w_object_rel=args.object_rel_reward, object_rel_std=args.object_rel_std)
+reward_cfg = RewardCfg(profile=args.reward_profile, w_object_rel=args.object_rel_reward,
+                       object_rel_std=args.object_rel_std, wuji_reward_scale=args.wuji_reward_scale)
 mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), layout.dim, robot.sensing,
           cfg=reward_cfg, include_root_position_error=robot.include_root_position_error)
 pipe = ObsPipeline(robot, mdp, layout, dev, PHYSICS_DT)

@@ -61,6 +61,10 @@ class RewardCfg:
     wuji_object_pos_std: float = 0.03
     wuji_object_rot_std: float = 0.5235987755982988  # 30 degrees in radians
     wuji_hand_tracking_std: float = 0.08
+    # Keep the weighted Wuji profile on the same per-step numerical scale as the
+    # released reward. The four positive weights sum to one, while the released
+    # reward has five unit-equivalent components before CONTROL_DT.
+    wuji_reward_scale: float = MAX_STEP_REWARD / CONTROL_DT
 
 
 def flatten_state(S) -> torch.Tensor:
@@ -206,7 +210,7 @@ class MDP:
                 + c.wuji_hand_object_weight * r_hand_object
                 + c.wuji_hand_tracking_weight * r_hand_track
                 + c.wuji_action_smooth_weight * r_smooth
-            ) * CONTROL_DT
+            ) * c.wuji_reward_scale * CONTROL_DT
         else:
             r = (r_track + c.w_action_rate * r_rate + c.w_joint_limit * r_lim) * CONTROL_DT
         if c.w_object_rel:
