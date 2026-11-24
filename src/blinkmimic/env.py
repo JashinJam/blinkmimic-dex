@@ -171,7 +171,7 @@ class TrackingSim:
                  device: str, gamma: float = 0.99, eval_mode: bool = False, max_episode_steps: int = 500,
                  reset_noise: bool = True, randomize: bool | None = None, fail_reset: float = 0.0, bin_fix: bool = False,
                  object_mjcf: str | None = None, dynamic_object: bool = False,
-                 object_mjcfs: dict[str, str] | None = None):  # fmt: skip
+                 object_mjcfs: dict[str, str] | None = None, allow_nonfinite_reset: bool = False):  # fmt: skip
         """``randomize`` (default: not eval_mode) switches domain randomization, observation noise and
         delay, and pushes; ``eval_mode`` switches evaluation bookkeeping (no auto-reset, episode starts
         exactly on the reference)."""
@@ -191,6 +191,7 @@ class TrackingSim:
             self.objects = []
         self.object = self.objects[0] if len(self.objects) == 1 else None
         self.dynamic_object = bool(dynamic_object)
+        self.allow_nonfinite_reset = bool(allow_nonfinite_reset)
         # Contact channels are fixed from the compiled model.  The deployed tactile branch only
         # observes whether each hand region touches an active object during the control step.
         self._tactile_geom_channel = torch.full((self.sim.mj_model.ngeom,), -1, dtype=torch.long, device=device)
@@ -724,7 +725,7 @@ class TrackingSim:
                     f"object={self.motion.clip_object_ids[int(clip_index)]}"
                     for env_id, frame, clip_index in zip(bad_ids.tolist(), bad_frames, bad_clip_indices)
                 )
-                raise FloatingPointError(
+                message = (
                     "invalid episode return before reset statistics: "
                     f"bad={int(bad.sum())}/{len(G)} "
                     f"term_finite={bool(torch.isfinite(term[ids].float()).all())} "
@@ -733,6 +734,19 @@ class TrackingSim:
                     f"reward_finite={bool(torch.isfinite(out['r'][ids]).all())} "
                     f"details=[{bad_details}]"
                 )
+                if not self.allow_nonfinite_reset:
+                    raise FloatingPointError(message)
+                print(f"[nonfinite_reset] {message}", flush=True)
+                self.ep_ret[bad_ids] = 0.0
+                self.ep_disc_ret[bad_ids] = 0.0
+                term[bad_ids] = True
+                out["r"][bad_ids] = 0.0
+                out["s1"][bad_ids] = out["s"][bad_ids]
+                if "object_s1" in out:
+                    out["object_s1"][bad_ids] = out["object_s"][bad_ids]
+                if "tactile1" in out:
+                    out["tactile1"][bad_ids] = out["tactile"][bad_ids]
+                G = self.ep_disc_ret[ids] + torch.where(term[ids], 0.0, (self.gamma**T) * (self.ep_ret[ids] / T) / (1 - self.gamma))
             b = self.start_bin[ids]
             if self.bin_fix:
                 self.bin_G.copy_(_bin_ema(self.bin_G, b, G, 0.8))

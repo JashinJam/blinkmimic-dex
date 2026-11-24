@@ -148,6 +148,8 @@ parser.add_argument("--log_dir", type=str, default=os.path.join(REPO, "logs", "r
 parser.add_argument("--seed", type=int, default=0)
 parser.add_argument("--resume", type=str, default=None)
 parser.add_argument("--amp", type=str, default="bf16", choices=["none", "bf16"], help="autocast dtype for MLP matmuls")
+parser.add_argument("--nonfinite_reset", action="store_true",
+                    help="treat a non-finite dynamic episode as a terminal failed reset after sanitizing its replay transition")
 args = parser.parse_args()
 
 if args.object_mjcf and args.object_mjcf_dir:
@@ -612,7 +614,7 @@ if object_enabled and (args.collect_graph or args.reset_masked):
     raise ValueError("object MJCFs currently require eager collection and eager resets")
 env = TrackingSim(sim_cfg, args.num_envs, robot, motion, mdp, dev, gamma=args.gamma, fail_reset=args.fail_reset,
                   bin_fix=args.bin_fix, object_mjcf=args.object_mjcf, dynamic_object=args.dynamic_object,
-                  object_mjcfs=object_mjcfs)
+                  object_mjcfs=object_mjcfs, allow_nonfinite_reset=args.nonfinite_reset)
 if INIT_BINS is not None:  # --resume: the checkpoint's reset-sampler statistics (episodes already running keep their start)
     env.bin_G.copy_(INIT_BINS["bin_G"]), env.bin_fail.copy_(INIT_BINS["bin_fail"]), env.bin_w_avg.copy_(INIT_BINS["bin_w_avg"])
 buffer = ReplayBuffer(args.buffer_steps, args.num_envs, dev, J, layout.dim,
