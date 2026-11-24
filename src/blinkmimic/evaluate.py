@@ -150,6 +150,24 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
         gather = env.active_object_index.view(N, 1, 1).expand(-1, 1, 7)
         return q_all.gather(1, gather).squeeze(1)
 
+    def check_object_error(frames: torch.Tensor, alive: torch.Tensor, save: bool = False) -> None:
+        """Accumulate task failure separately from the robot tracking termination."""
+        if not dynamic_object_eval:
+            return
+        frames = frames.clamp(max=motion.num_frames - 1)
+        object_q = active_object_q()
+        ref_object_p = motion.object_p[frames] + env.scene.env_origins
+        ref_object_q = mat_to_quat(motion.object_R[frames])
+        pos_error = torch.linalg.vector_norm(object_q[:, :3] - ref_object_p, dim=-1)
+        quat_dot = torch.abs((object_q[:, 3:7] * ref_object_q).sum(-1)).clamp(0.0, 1.0)
+        rot_error = 2.0 * torch.acos(quat_dot)
+        object_max_pos.copy_(torch.maximum(object_max_pos, torch.where(alive, pos_error, 0.0)))
+        object_max_rot.copy_(torch.maximum(object_max_rot, torch.where(alive, rot_error, 0.0)))
+        object_failed.logical_or_(alive & ((pos_error > OBJECT_POS_SUCCESS_M) | (rot_error > object_rot_threshold_rad)))
+        if save:
+            traj["object_pos_error"].append(pos_error.cpu())
+            traj["object_rot_error"].append(rot_error.cpu())
+
     while not bool(env.done_eval.all()):
         S = env.state()
         o = env.observe()
@@ -162,21 +180,9 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
             context = None
         a = pi(hist, motion.goal(env.f, K), context=context)
         alive = ~env.done_eval.clone()
-        if dynamic_object_eval:
-            # Tracking termination and task success are separate. A hand can keep
-            # tracking its reference after a dynamic object has already fallen.
-            object_q = active_object_q()
-            ref_object_p = motion.object_p[env.f] + env.scene.env_origins
-            ref_object_q = mat_to_quat(motion.object_R[env.f])
-            pos_error = torch.linalg.vector_norm(object_q[:, :3] - ref_object_p, dim=-1)
-            quat_dot = torch.abs((object_q[:, 3:7] * ref_object_q).sum(-1)).clamp(0.0, 1.0)
-            rot_error = 2.0 * torch.acos(quat_dot)
-            object_max_pos = torch.maximum(object_max_pos, torch.where(alive, pos_error, 0.0))
-            object_max_rot = torch.maximum(object_max_rot, torch.where(alive, rot_error, 0.0))
-            object_failed |= alive & ((pos_error > OBJECT_POS_SUCCESS_M) | (rot_error > object_rot_threshold_rad))
-            if record:
-                traj["object_pos_error"].append(pos_error.cpu())
-                traj["object_rot_error"].append(rot_error.cpu())
+        # The rollout remains intact for tracking diagnostics. A tolerance breach
+        # is recorded as task failure even though the tracking policy may continue.
+        check_object_error(env.f, alive, save=bool(record))
         if record:
             traj["root_p"].append(S[0].cpu()), traj["root_quat"].append(mat_to_quat(S[1]).cpu())
             traj["q"].append(S[4].cpu()), traj["f"].append(env.f.cpu()), traj["alive"].append(alive.cpu())
@@ -184,6 +190,9 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
         ret += torch.where(alive, out["r"], 0.0)
         steps += alive.float()
         env.f = torch.minimum(env.f, clip_end - 1)  # finished clips keep stepping; keep f+1 in range
+        # Check the post-step state too, including the final frame where no next
+        # loop iteration would otherwise inspect the dropped object.
+        check_object_error(env.f, alive)
     clip_len = motion.clip_len[clip_of]
     norm = ret / ((clip_len - 1).float() * MAX_STEP_REWARD)
     norm_c = norm.view(args.repeats, C).mean(0)
@@ -235,7 +244,7 @@ done = set()
 if os.path.exists(out_csv):
     done = {int(l.split(",")[0]) for l in open(out_csv).read().strip().splitlines()[1:]}
 else:
-    open(out_csv, "w").write("iteration,train_wall_h,saved_at,eval_at,norm_return,norm_return_framew,n_failed,failed\n")
+    open(out_csv, "w").write("iteration,train_wall_h,saved_at,eval_at,norm_return,norm_return_framew,n_failed,n_task_failed,task_success_rate,failed,task_failed\n")
 while True:
     ckpts = sorted(glob.glob(os.path.join(args.run_dir, "ckpt_*.pt")))[:: args.every]
     todo = [c for c in ckpts if int(os.path.basename(c)[5:11]) not in done]
@@ -244,10 +253,14 @@ while True:
         ck = torch.load(c, map_location=dev)
         t0 = time.time()
         res = evaluate(env, ck)
-        line = f"{it},{ck['wall_time'] / 3600:.4f},{ck['saved_at']},{time.strftime('%Y-%m-%d %H:%M:%S')},{res['norm_return']:.4f},{res['norm_return_framew']:.4f},{res['n_failed']},{'|'.join(res['failed'])}\n"
+        line = (f"{it},{ck['wall_time'] / 3600:.4f},{ck['saved_at']},{time.strftime('%Y-%m-%d %H:%M:%S')},"
+                f"{res['norm_return']:.4f},{res['norm_return_framew']:.4f},{res['n_failed']},{res['n_task_failed']},"
+                f"{res['task_success_rate']:.4f},{'|'.join(res['failed'])},{'|'.join(res['task_failed'])}\n")
         open(out_csv, "a").write(line)
         json.dump(res, open(c.replace(".pt", "_eval.json"), "w"), indent=1)
-        print(f"[eval] it {it} ({ck['wall_time'] / 3600:.2f} h): norm return {res['norm_return']:.4f}, failed {res['n_failed']}/{C} ({time.time() - t0:.0f}s)", flush=True)
+        print(f"[eval] it {it} ({ck['wall_time'] / 3600:.2f} h): norm return {res['norm_return']:.4f}, "
+              f"tracking_failed {res['n_failed']}/{C}, task_success {res['task_success_rate']:.4f} "
+              f"({time.time() - t0:.0f}s)", flush=True)
         done.add(it)
     if not args.watch:
         break
