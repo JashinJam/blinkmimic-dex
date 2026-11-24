@@ -154,6 +154,8 @@ parser.add_argument("--wuji_reward_scale", type=float, default=5.0,
                     help="numerical scale for reward_profile=wuji_v1, relative to the released per-step reward")
 parser.add_argument("--wuji_action_smooth_weight", type=float, default=-0.05,
                     help="Wuji action-smooth penalty coefficient; default matches the reported reward composition")
+parser.add_argument("--wuji_reward_std_mult", type=float, default=1.0,
+                    help="multiplier for Wuji Gaussian reward widths; 1.0 keeps the reported thresholds")
 parser.add_argument("--reward_term_log", action="store_true",
                     help="append raw Wuji reward-term means to train_log.csv for bounded reward diagnostics")
 parser.add_argument("--log_dir", type=str, default=os.path.join(REPO, "logs", "run"))
@@ -180,6 +182,8 @@ if args.reward_profile == "wuji_v1" and args.dynamic_object and not args.wm_obje
     raise ValueError("--reward_profile wuji_v1 with dynamic objects requires --wm_object_state")
 if args.reward_profile == "wuji_v1" and args.wuji_reward_scale <= 0:
     raise ValueError("--wuji_reward_scale must be positive")
+if args.reward_profile == "wuji_v1" and args.wuji_reward_std_mult <= 0:
+    raise ValueError("--wuji_reward_std_mult must be positive")
 if args.reward_term_log and args.collect_graph:
     raise ValueError("--reward_term_log currently requires eager collection")
 if args.wm_object_state and not args.dynamic_object:
@@ -227,7 +231,11 @@ object_enabled = args.object_mjcf is not None or object_mjcfs is not None
 layout = XiLayout(robot, dev)
 normalize_xi = layout.normalize
 reward_cfg = RewardCfg(profile=args.reward_profile, w_object_rel=args.object_rel_reward,
-                       object_rel_std=args.object_rel_std, wuji_reward_scale=args.wuji_reward_scale,
+                       object_rel_std=args.object_rel_std * args.wuji_reward_std_mult,
+                       wuji_object_pos_std=0.03 * args.wuji_reward_std_mult,
+                       wuji_object_rot_std=0.5235987755982988 * args.wuji_reward_std_mult,
+                       wuji_hand_tracking_std=0.08 * args.wuji_reward_std_mult,
+                       wuji_reward_scale=args.wuji_reward_scale,
                        wuji_action_smooth_weight=args.wuji_action_smooth_weight)
 mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), layout.dim, robot.sensing,
           cfg=reward_cfg, include_root_position_error=robot.include_root_position_error)
