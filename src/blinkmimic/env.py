@@ -233,6 +233,20 @@ class TrackingSim:
         self.J = robot.num_joints
         self.spec = robot
         self.motion, self.mdp, self.gamma = motion, mdp, gamma
+        if self.dynamic_object and len(self.objects) > 1:
+            # All object free joints are contiguous 7/6-tuples in qpos/qvel.  Keep
+            # their addresses and staging poses batched so the inactive-object
+            # guard below is one device assignment instead of one entity write per
+            # object and environment.
+            self._object_qadr = torch.stack([obj.indexing.free_joint_q_adr for obj in self.objects]).to(device)
+            self._object_vadr = torch.stack([obj.indexing.free_joint_v_adr for obj in self.objects]).to(device)
+            self._hidden_object_pose = torch.zeros((self.N, len(self.objects), 7), device=device)
+            self._hidden_object_pose[..., 0] = 100.0 + 10.0 * torch.arange(len(self.objects), device=device)
+            self._hidden_object_pose[..., 2] = 100.0
+            self._hidden_object_pose[..., :3] += self.scene.env_origins[:, None, :]
+            self._hidden_object_pose[..., 3] = 1.0
+        else:
+            self._object_qadr = self._object_vadr = self._hidden_object_pose = None
         self._object_index_by_id = {object_id: i for i, object_id in enumerate(self.object_ids)}
         self._object_index_by_clip = torch.tensor(
             [self._object_index_by_id.get(x, 0) for x in motion.clip_object_ids], dtype=torch.long, device=device
@@ -336,17 +350,11 @@ class TrackingSim:
         """
         if not self.dynamic_object or len(self.objects) <= 1:
             return
-        for i, obj in enumerate(self.objects):
-            ids = (self.active_object_index != i).nonzero(as_tuple=False).flatten()
-            if len(ids) == 0:
-                continue
-            pose = torch.zeros((len(ids), 7), device=self.device)
-            pose[:, 0] = 100.0 + 10.0 * i
-            pose[:, 2] = 100.0
-            pose[:, :3] += self.scene.env_origins[ids]
-            obj.write_root_state_to_sim(
-                torch.cat((pose, torch.zeros((len(ids), 6), device=self.device)), -1), env_ids=ids
-            )
+        mask = self.active_object_index[:, None] != torch.arange(len(self.objects), device=self.device)[None, :]
+        qpos = self.sim.data.qpos[:, self._object_qadr]
+        qvel = self.sim.data.qvel[:, self._object_vadr]
+        self.sim.data.qpos[:, self._object_qadr] = torch.where(mask[..., None], self._hidden_object_pose, qpos)
+        self.sim.data.qvel[:, self._object_vadr] = torch.where(mask[..., None], torch.zeros_like(qvel), qvel)
 
     def _write_reference_root(self, frames: torch.Tensor, env_ids: torch.Tensor | None = None,
                               next_frames: torch.Tensor | None = None, fraction: torch.Tensor | None = None) -> None:
