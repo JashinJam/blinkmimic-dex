@@ -305,9 +305,12 @@ class TrackingSim:
                                  mat_to_quat(self.motion.object_R[frames])), -1)
         for i, obj in enumerate(self.objects):
             # Keep inactive assets far from the hand while retaining a valid state in every replicated world.
+            # Their mesh origins are object-specific; putting every free body at z=0.1 can therefore
+            # leave some inactive meshes below the ground plane and add spurious terrain constraints.
+            # A high, separated staging position keeps inactive dynamic assets out of the physics scene.
             hidden = torch.zeros_like(pose_active)
             hidden[:, 0] = 100.0 + 10.0 * i
-            hidden[:, 2] = 0.1
+            hidden[:, 2] = 100.0
             hidden[:, :3] += self.scene.env_origins[env_ids]
             pose = torch.where((active == i).unsqueeze(-1), pose_active, hidden)
             if obj.is_mocap:
