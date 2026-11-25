@@ -12,7 +12,7 @@ import torch
 
 from .kinematics import Kinematics
 from .motion import CONTROL_DT, MotionLib
-from .rotations import mat_to_6d, mm3, mv3, quat_to_mat, mat_to_quat, rot_angle_sq, so3_exp, yaw_mat
+from .rotations import mat_to_6d, mm3, mv3, quat_to_mat, mat_to_quat, rot_angle_sq, so3_exp, so3_log, yaw_mat
 from .sensing import SensingCfg, obs_noise
 
 
@@ -85,6 +85,22 @@ def flashdex_object_features(object_state: torch.Tensor) -> torch.Tensor:
     return torch.cat((
         object_state[..., :3],
         mat_to_quat(so3_exp(object_state[..., 3:6])),
+        object_state[..., 6:12],
+    ), -1)
+
+
+def flashdex_object_error_features(S, object_state: torch.Tensor, frames: torch.Tensor, motion) -> torch.Tensor:
+    """Build a 13-D privileged object-error input from current and reference state."""
+    p, R = S[0], S[1]
+    current_rel_p = object_state[..., :3]
+    current_rel_R = so3_exp(object_state[..., 3:6])
+    ref_rel_p = mv3(R.transpose(-1, -2), motion.object_p[frames] - p)
+    ref_rel_R = mm3(R.transpose(-1, -2), motion.object_R[frames])
+    error_R = mm3(ref_rel_R.transpose(-1, -2), current_rel_R)
+    error_rot = so3_log(error_R)
+    return torch.cat((
+        current_rel_p - ref_rel_p,
+        mat_to_quat(so3_exp(error_rot)),
         object_state[..., 6:12],
     ), -1)
 

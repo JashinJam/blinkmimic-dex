@@ -68,7 +68,7 @@ import blinkmimic.networks as networks
 from blinkmimic.dr import XiLayout
 from blinkmimic.env import TACTILE_DIM, TrackingSim, make_sim, resolve_object_mjcfs
 from blinkmimic.kinematics import Kinematics
-from blinkmimic.mdp import MAX_STEP_REWARD, MDP, flashdex_object_features
+from blinkmimic.mdp import MAX_STEP_REWARD, MDP, flashdex_object_error_features, flashdex_object_features
 from blinkmimic.motion import MotionLib
 from blinkmimic.networks import Policy, policy_kwargs
 from blinkmimic.robot import RobotSpec, get_robot
@@ -123,6 +123,8 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
     K, Hh = a_["goal_frames"], a_["hist"]
     tactile = bool(a_.get("tactile_gru", False))
     privileged_object = bool(a_.get("pi_object_state", False))
+    privileged_error = bool(a_.get("pi_object_error", False))
+    privileged_object = privileged_object or privileged_error
     tactile_z_dim = int(a_.get("tactile_z_dim", 32))
     tactile_hidden = int(a_.get("tactile_hidden", 128))
     networks.AMP_DTYPE = torch.bfloat16 if a_.get("amp", "none") == "bf16" else None
@@ -231,7 +233,8 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
         else:
             context = None
         if privileged_object:
-            obj = flashdex_object_features(env.object_state())
+            raw_obj = env.object_state()
+            obj = flashdex_object_error_features(S, raw_obj, env.f, motion) if privileged_error else flashdex_object_features(raw_obj)
             object_hist = obj.unsqueeze(1).repeat(1, Hh, 1) if object_hist is None else torch.cat((object_hist[:, 1:], obj.unsqueeze(1)), 1)
         a = pi(hist, motion.goal(env.f, K), context=context, object_hist=object_hist)
         alive = ~env.done_eval.clone()

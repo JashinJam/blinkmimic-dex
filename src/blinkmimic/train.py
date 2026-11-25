@@ -145,6 +145,8 @@ parser.add_argument("--wm_object_state", action="store_true",
                     help="give the training world model and critic a privileged dynamic-object state slot; the Actor remains object-blind")
 parser.add_argument("--pi_object_state", action="store_true",
                     help="give the Actor FlashDex-style privileged object fields as a history")
+parser.add_argument("--pi_object_error", action="store_true",
+                    help="give the Actor FlashDex-style current object tracking error and velocity as a history")
 parser.add_argument("--tactile_gru", action="store_true",
                     help="encode a short six-channel simulation tactile history and train it with a privileged object-state auxiliary target")
 parser.add_argument("--tactile_hidden", type=int, default=128)
@@ -198,6 +200,13 @@ if args.pi_object_state and not args.wm_object_state:
     raise ValueError("--pi_object_state requires --wm_object_state")
 if args.pi_object_state and (args.cuda_graph or args.collect_graph or args.reset_masked or args.eprobe_share or args.eprobe_graph or args.eprobe_async):
     raise ValueError("--pi_object_state currently uses eager collection, resets, and evaluation")
+if args.pi_object_state and args.pi_object_error:
+    raise ValueError("--pi_object_state and --pi_object_error are mutually exclusive")
+if args.pi_object_error and (not args.dynamic_object or not args.wm_object_state):
+    raise ValueError("--pi_object_error requires --dynamic_object --wm_object_state")
+if args.pi_object_error and (args.cuda_graph or args.collect_graph or args.reset_masked or args.eprobe_share or args.eprobe_graph or args.eprobe_async):
+    raise ValueError("--pi_object_error currently uses eager collection, resets, and evaluation")
+PI_OBJECT = args.pi_object_state or args.pi_object_error
 if args.tactile_gru:
     if not args.dynamic_object or not args.wm_object_state:
         raise ValueError("--tactile_gru requires --dynamic_object --wm_object_state")
@@ -213,7 +222,7 @@ from blinkmimic.buffer import ReplayBuffer
 from blinkmimic.dr import XiLayout
 from blinkmimic.env import PHYSICS_DT, TACTILE_DIM, TrackingSim, make_sim, resolve_object_mjcfs
 from blinkmimic.kinematics import Kinematics
-from blinkmimic.mdp import MDP, RewardCfg, flashdex_object_features, inv_dim, unflatten_state
+from blinkmimic.mdp import MDP, RewardCfg, flashdex_object_error_features, flashdex_object_features, inv_dim, unflatten_state
 from blinkmimic.motion import CONTROL_DT, MotionLib
 import blinkmimic.networks as networks
 import blinkmimic.rotations as rotations
@@ -269,7 +278,7 @@ pi = Policy(mdp.obs_dim, GOAL_DIM, J, hist=Hh, enc_hidden=widths(args.enc_hidden
             context_input_dim=mdp.obs_dim + TACTILE_OBS_DIM if args.tactile_gru else 0,
             context_hidden=args.tactile_hidden, context_z_dim=args.tactile_z_dim,
             context_target_dim=OBJECT_STATE_DIM if OBJECT_STATE_DIM else 13,
-            object_state_dim=13 if args.pi_object_state else 0,
+            object_state_dim=13 if PI_OBJECT else 0,
             **policy_kwargs(vars(args), robot)).to(dev)
 critic = Critic(CRITIC_IN).to(dev)
 GRAPH = args.cuda_graph
@@ -387,7 +396,8 @@ def _imag_step(S, O, o_hist, a_prev, f, xi, xi_n, g, context=None, object_hist=N
     o1 = mdp.add_noise(mdp.obs(S1, a, xi, f1))
     o_hist = torch.cat((o_hist[:, 1:], o1.unsqueeze(1)), 1)
     if object_hist is not None:
-        object_hist = torch.cat((object_hist[:, 1:], flashdex_object_features(O1).unsqueeze(1)), 1)
+        actor_obj = flashdex_object_error_features(S1, O1, f1, motion) if args.pi_object_error else flashdex_object_features(O1)
+        object_hist = torch.cat((object_hist[:, 1:], actor_obj.unsqueeze(1)), 1)
     return S1, O1, a, o_hist, f1, motion.goal(f1, K), object_hist
 
 
@@ -404,7 +414,8 @@ def _imag_step_sensed(S, O, o_hist, a_prev, f, xi, xi_n, g, st, context=None, ob
     o1, st = pipe.observe(st, pipe.raw_obs(st, S1, a, xi, f1), noise=True, delay=True)
     o_hist = torch.cat((o_hist[:, 1:], o1.unsqueeze(1)), 1)
     if object_hist is not None:
-        object_hist = torch.cat((object_hist[:, 1:], flashdex_object_features(O1).unsqueeze(1)), 1)
+        actor_obj = flashdex_object_error_features(S1, O1, f1, motion) if args.pi_object_error else flashdex_object_features(O1)
+        object_hist = torch.cat((object_hist[:, 1:], actor_obj.unsqueeze(1)), 1)
     return S1, O1, a, o_hist, f1, motion.goal(f1, K), st, object_hist
 
 
@@ -566,7 +577,11 @@ def policy_update():
         context, aux_pred = pi.encode_context(torch.cat((o_hist, h["tactile"]), -1))
         aux_target = pi.tactile_encoder.target_normalized(s["object_s"])
         aux_loss = ((aux_pred - aux_target) ** 2).mean()
-    object_hist = flashdex_object_features(h["object_s"]) if args.pi_object_state else None
+    if PI_OBJECT:
+        hist_S = unflatten_state(h["s"])
+        object_hist = flashdex_object_error_features(hist_S, h["object_s"], h["f"], motion) if args.pi_object_error else flashdex_object_features(h["object_s"])
+    else:
+        object_hist = None
     set_requires_grad(wm, False)
     set_requires_grad(critic, False)
     B = args.pi_batch
@@ -678,7 +693,7 @@ buffer = ReplayBuffer(args.buffer_steps, args.num_envs, dev, J, layout.dim,
                       OBJECT_STATE_DIM, TACTILE_OBS_DIM)  # fmt: skip
 obs_hist = torch.zeros(args.num_envs, Hh, mdp.obs_dim, device=dev)
 tactile_hist = torch.zeros(args.num_envs, Hh, TACTILE_DIM, device=dev) if args.tactile_gru else None
-object_hist = torch.zeros(args.num_envs, Hh, 13, device=dev) if args.pi_object_state else None
+object_hist = torch.zeros(args.num_envs, Hh, 13, device=dev) if PI_OBJECT else None
 
 
 CG = {"calls": 0}  # --collect_graph: static tensors and the graph
@@ -790,8 +805,10 @@ def collect(n_steps: int, stats: dict):
         if args.tactile_gru:
             tactile_hist = torch.where(fresh[:, None, None], touch.unsqueeze(1).expand_as(tactile_hist),
                                        torch.cat((tactile_hist[:, 1:], touch.unsqueeze(1)), 1))
-        if args.pi_object_state:
-            obj = flashdex_object_features(env.object_state())
+        if PI_OBJECT:
+            current_S = env.state()
+            raw_obj = env.object_state()
+            obj = flashdex_object_error_features(current_S, raw_obj, env.f, motion) if args.pi_object_error else flashdex_object_features(raw_obj)
             object_hist = torch.where(fresh[:, None, None], obj.unsqueeze(1).expand_as(object_hist),
                                       torch.cat((object_hist[:, 1:], obj.unsqueeze(1)), 1))
             pi.object_norm.update(obj)
