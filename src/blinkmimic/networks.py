@@ -267,10 +267,12 @@ class Policy(nn.Module):
     def __init__(self, obs_dim: int, goal_dim: int, act_dim: int, hist: int = 10, z_dim: int = 32,
                  enc_hidden=(2048, 1024, 512, 256), dec_hidden=(2048, 1024, 512, 256), ref_skip=None,
                  context_dim: int = 0, context_input_dim: int = 0, context_hidden: int = 128,
-                 context_z_dim: int = 32, context_target_dim: int = 13):  # fmt: skip
+                 context_z_dim: int = 32, context_target_dim: int = 13,
+                 object_state_dim: int = 0):  # fmt: skip
         super().__init__()
         self.hist = hist
         self.context_dim = int(context_dim)
+        self.object_state_dim = int(object_state_dim)
         if self.context_dim:
             if context_input_dim <= 0:
                 raise ValueError("context_input_dim is required when context_dim is enabled")
@@ -285,26 +287,38 @@ class Policy(nn.Module):
             self.register_buffer("ref_q0", torch.tensor(ref_skip[1], dtype=torch.float32))
             self.register_buffer("ref_alpha", torch.tensor(ref_skip[2], dtype=torch.float32))
         self.enc = mlp(goal_dim, list(enc_hidden), z_dim)
-        self.dec = mlp(z_dim + obs_dim * hist + self.context_dim, list(dec_hidden), act_dim)
+        self.dec = mlp(z_dim + obs_dim * hist + self.object_state_dim * hist + self.context_dim,
+                       list(dec_hidden), act_dim)
         with torch.no_grad():
             self.dec[-1].weight.mul_(0.01)
             self.dec[-1].bias.zero_()
         self.obs_norm = RunningNorm(obs_dim)
         self.goal_norm = RunningNorm(goal_dim)
+        self.object_norm = RunningNorm(self.object_state_dim) if self.object_state_dim else None
 
     def forward(self, obs_hist: torch.Tensor, goal: torch.Tensor, z: torch.Tensor | None = None,
-                context: torch.Tensor | None = None) -> torch.Tensor:
+                context: torch.Tensor | None = None, object_hist: torch.Tensor | None = None) -> torch.Tensor:
         """obs_hist: (B, hist, obs_dim) noisy observations, newest last. ``z`` (optional) is
         ``encode(goal)`` computed beforehand."""
         o = self.obs_norm(obs_hist).flatten(-2)
+        if self.object_state_dim:
+            if object_hist is None:
+                raise ValueError("object history is required by this privileged policy")
+            if object_hist.shape[-1] != self.object_state_dim:
+                raise ValueError(f"expected object history width {self.object_state_dim}, got {object_hist.shape[-1]}")
+            object_features = self.object_norm(object_hist).flatten(-2)
+        else:
+            object_features = None
         if z is None:
             z = self.encode(goal)
         if self.context_dim:
             if context is None:
                 raise ValueError("context is required for a tactile policy")
-            x = torch.cat((z, o, context), -1)
+            parts = (z, o) if object_features is None else (z, o, object_features)
+            x = torch.cat((*parts, context), -1)
         else:
-            x = torch.cat((z, o), -1)
+            parts = (z, o) if object_features is None else (z, o, object_features)
+            x = torch.cat(parts, -1)
         a = run_mlp(self.dec, x)
         if self.ref_off is not None:
             q_ref = goal[..., self.ref_off : self.ref_off + a.shape[-1]]

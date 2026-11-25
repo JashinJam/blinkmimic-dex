@@ -143,6 +143,8 @@ parser.add_argument("--task_object_fail_grace_steps", type=int, default=15,
                     help="steps after reset before --task_object_fail_m can terminate an episode")
 parser.add_argument("--wm_object_state", action="store_true",
                     help="give the training world model and critic a privileged dynamic-object state slot; the Actor remains object-blind")
+parser.add_argument("--pi_object_state", action="store_true",
+                    help="give the Actor FlashDex-style privileged object fields as a history")
 parser.add_argument("--tactile_gru", action="store_true",
                     help="encode a short six-channel simulation tactile history and train it with a privileged object-state auxiliary target")
 parser.add_argument("--tactile_hidden", type=int, default=128)
@@ -190,6 +192,12 @@ if args.reward_term_log and args.collect_graph:
     raise ValueError("--reward_term_log currently requires eager collection")
 if args.wm_object_state and not args.dynamic_object:
     raise ValueError("--wm_object_state requires --dynamic_object")
+if args.pi_object_state and not args.dynamic_object:
+    raise ValueError("--pi_object_state requires --dynamic_object")
+if args.pi_object_state and not args.wm_object_state:
+    raise ValueError("--pi_object_state requires --wm_object_state")
+if args.pi_object_state and (args.cuda_graph or args.collect_graph or args.reset_masked or args.eprobe_share or args.eprobe_graph or args.eprobe_async):
+    raise ValueError("--pi_object_state currently uses eager collection, resets, and evaluation")
 if args.tactile_gru:
     if not args.dynamic_object or not args.wm_object_state:
         raise ValueError("--tactile_gru requires --dynamic_object --wm_object_state")
@@ -205,7 +213,7 @@ from blinkmimic.buffer import ReplayBuffer
 from blinkmimic.dr import XiLayout
 from blinkmimic.env import PHYSICS_DT, TACTILE_DIM, TrackingSim, make_sim, resolve_object_mjcfs
 from blinkmimic.kinematics import Kinematics
-from blinkmimic.mdp import MDP, RewardCfg, inv_dim, unflatten_state
+from blinkmimic.mdp import MDP, RewardCfg, flashdex_object_features, inv_dim, unflatten_state
 from blinkmimic.motion import CONTROL_DT, MotionLib
 import blinkmimic.networks as networks
 import blinkmimic.rotations as rotations
@@ -261,6 +269,7 @@ pi = Policy(mdp.obs_dim, GOAL_DIM, J, hist=Hh, enc_hidden=widths(args.enc_hidden
             context_input_dim=mdp.obs_dim + TACTILE_OBS_DIM if args.tactile_gru else 0,
             context_hidden=args.tactile_hidden, context_z_dim=args.tactile_z_dim,
             context_target_dim=OBJECT_STATE_DIM if OBJECT_STATE_DIM else 13,
+            object_state_dim=13 if args.pi_object_state else 0,
             **policy_kwargs(vars(args), robot)).to(dev)
 critic = Critic(CRITIC_IN).to(dev)
 GRAPH = args.cuda_graph
@@ -368,8 +377,8 @@ def _wm_err(S_hat, O_hat, s1, O1, mask):
     return (e * mask).sum() / s1.shape[0], e[:, -1]
 
 
-def _imag_step(S, O, o_hist, a_prev, f, xi, xi_n, g, context=None):
-    a = pi(o_hist, g, context=context)
+def _imag_step(S, O, o_hist, a_prev, f, xi, xi_n, g, context=None, object_hist=None):
+    a = pi(o_hist, g, context=context, object_hist=object_hist)
     if OBJECT_STATE_DIM:
         S1, O1 = wm.step(S, a, a_prev, xi_n, O)
     else:
@@ -377,12 +386,14 @@ def _imag_step(S, O, o_hist, a_prev, f, xi, xi_n, g, context=None):
     f1 = f + 1
     o1 = mdp.add_noise(mdp.obs(S1, a, xi, f1))
     o_hist = torch.cat((o_hist[:, 1:], o1.unsqueeze(1)), 1)
-    return S1, O1, a, o_hist, f1, motion.goal(f1, K)
+    if object_hist is not None:
+        object_hist = torch.cat((object_hist[:, 1:], flashdex_object_features(O1).unsqueeze(1)), 1)
+    return S1, O1, a, o_hist, f1, motion.goal(f1, K), object_hist
 
 
-def _imag_step_sensed(S, O, o_hist, a_prev, f, xi, xi_n, g, st, context=None):
+def _imag_step_sensed(S, O, o_hist, a_prev, f, xi, xi_n, g, st, context=None, object_hist=None):
     """Imagination step with the robot's stateful signal chain (filters, delay) at the control rate."""
-    a = pi(o_hist, g, context=context)
+    a = pi(o_hist, g, context=context, object_hist=object_hist)
     if OBJECT_STATE_DIM:
         S1, O1 = wm.step(S, a, a_prev, xi_n, O)
     else:
@@ -392,7 +403,9 @@ def _imag_step_sensed(S, O, o_hist, a_prev, f, xi, xi_n, g, st, context=None):
     st = pipe.filter_update(st, S1[5], gyro, accel, xi, CONTROL_DT, noise=True, ctrl_rate=True)
     o1, st = pipe.observe(st, pipe.raw_obs(st, S1, a, xi, f1), noise=True, delay=True)
     o_hist = torch.cat((o_hist[:, 1:], o1.unsqueeze(1)), 1)
-    return S1, O1, a, o_hist, f1, motion.goal(f1, K), st
+    if object_hist is not None:
+        object_hist = torch.cat((object_hist[:, 1:], flashdex_object_features(O1).unsqueeze(1)), 1)
+    return S1, O1, a, o_hist, f1, motion.goal(f1, K), st, object_hist
 
 
 def _reward_term(S, O, f, a, a_prev):
@@ -553,6 +566,7 @@ def policy_update():
         context, aux_pred = pi.encode_context(torch.cat((o_hist, h["tactile"]), -1))
         aux_target = pi.tactile_encoder.target_normalized(s["object_s"])
         aux_loss = ((aux_pred - aux_target) ** 2).mean()
+    object_hist = flashdex_object_features(h["object_s"]) if args.pi_object_state else None
     set_requires_grad(wm, False)
     set_requires_grad(critic, False)
     B = args.pi_batch
@@ -563,9 +577,13 @@ def policy_update():
     for t in range(HZ):
         Aps.append(a_prev)
         if pipe.stateful:
-            S, O, a_prev, o_hist, f, g, st = imag_step_sensed(S, O, o_hist, a_prev, f, xi, xi_n, g, st, context)
+            S, O, a_prev, o_hist, f, g, st, object_hist = imag_step_sensed(
+                S, O, o_hist, a_prev, f, xi, xi_n, g, st, context, object_hist
+            )
         else:
-            S, O, a_prev, o_hist, f, g = imag_step(S, O, o_hist, a_prev, f, xi, xi_n, g, context)
+            S, O, a_prev, o_hist, f, g, object_hist = imag_step(
+                S, O, o_hist, a_prev, f, xi, xi_n, g, context, object_hist
+            )
         Ss.append(S), Os.append(O), As.append(a_prev), Fs.append(f), Gs.append(g)
     flat = lambda xs: torch.stack(xs).flatten(0, 1)  # noqa: E731  (H*B, ...)
     S_all = tuple(flat([St[i] for St in Ss]) for i in range(6))
@@ -660,6 +678,7 @@ buffer = ReplayBuffer(args.buffer_steps, args.num_envs, dev, J, layout.dim,
                       OBJECT_STATE_DIM, TACTILE_OBS_DIM)  # fmt: skip
 obs_hist = torch.zeros(args.num_envs, Hh, mdp.obs_dim, device=dev)
 tactile_hist = torch.zeros(args.num_envs, Hh, TACTILE_DIM, device=dev) if args.tactile_gru else None
+object_hist = torch.zeros(args.num_envs, Hh, 13, device=dev) if args.pi_object_state else None
 
 
 CG = {"calls": 0}  # --collect_graph: static tensors and the graph
@@ -744,7 +763,7 @@ def collect_graphed_step():
 
 @torch.no_grad()
 def collect(n_steps: int, stats: dict):
-    global obs_hist, tactile_hist, sim_steps
+    global obs_hist, tactile_hist, object_hist, sim_steps
     if args.collect_graph:
         for _ in range(n_steps):
             core = collect_graphed_step()
@@ -771,11 +790,16 @@ def collect(n_steps: int, stats: dict):
         if args.tactile_gru:
             tactile_hist = torch.where(fresh[:, None, None], touch.unsqueeze(1).expand_as(tactile_hist),
                                        torch.cat((tactile_hist[:, 1:], touch.unsqueeze(1)), 1))
+        if args.pi_object_state:
+            obj = flashdex_object_features(env.object_state())
+            object_hist = torch.where(fresh[:, None, None], obj.unsqueeze(1).expand_as(object_hist),
+                                      torch.cat((object_hist[:, 1:], obj.unsqueeze(1)), 1))
+            pi.object_norm.update(obj)
         g = motion.goal(env.f, K)
         pi.obs_norm.update(o)
         pi.goal_norm.update(g)
         context = pi.encode_context(torch.cat((obs_hist, tactile_hist), -1))[0] if args.tactile_gru else None
-        a = pi(obs_hist, g, context=context)
+        a = pi(obs_hist, g, context=context, object_hist=object_hist)
         a = torch.clamp(a + args.action_noise * torch.randn_like(a), -20, 20)
         out = env.step(a)
         if args.reward_term_log:

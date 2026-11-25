@@ -68,7 +68,7 @@ import blinkmimic.networks as networks
 from blinkmimic.dr import XiLayout
 from blinkmimic.env import TACTILE_DIM, TrackingSim, make_sim, resolve_object_mjcfs
 from blinkmimic.kinematics import Kinematics
-from blinkmimic.mdp import MAX_STEP_REWARD, MDP
+from blinkmimic.mdp import MAX_STEP_REWARD, MDP, flashdex_object_features
 from blinkmimic.motion import MotionLib
 from blinkmimic.networks import Policy, policy_kwargs
 from blinkmimic.robot import RobotSpec, get_robot
@@ -122,6 +122,7 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
     motion.set_causal_goal(a_.get("causal_goal", False))
     K, Hh = a_["goal_frames"], a_["hist"]
     tactile = bool(a_.get("tactile_gru", False))
+    privileged_object = bool(a_.get("pi_object_state", False))
     tactile_z_dim = int(a_.get("tactile_z_dim", 32))
     tactile_hidden = int(a_.get("tactile_hidden", 128))
     networks.AMP_DTYPE = torch.bfloat16 if a_.get("amp", "none") == "bf16" else None
@@ -131,7 +132,8 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
                 context_dim=tactile_z_dim if tactile else 0,
                 context_input_dim=mdp.obs_dim + TACTILE_DIM if tactile else 0,
                 context_hidden=tactile_hidden, context_z_dim=tactile_z_dim,
-                context_target_dim=13, **policy_kwargs(a_, robot)).to(dev)  # fmt: skip
+                context_target_dim=13, object_state_dim=13 if privileged_object else 0,
+                **policy_kwargs(a_, robot)).to(dev)  # fmt: skip
     pi.load_state_dict(ck["pi"])
     pi.eval()
     ids = torch.arange(N, device=dev)
@@ -143,8 +145,11 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
     steps = torch.zeros(N, device=dev)
     hist = None
     tactile_hist = None
+    object_hist = None
     traj = {"root_p": [], "root_quat": [], "q": [], "f": [], "alive": []}
     dynamic_object_eval = bool(args.dynamic_object and env.objects and motion.object_p is not None)
+    if privileged_object and not dynamic_object_eval:
+        raise ValueError("privileged Actor evaluation requires a dynamic object")
     if args.success_criterion == "mt" and not dynamic_object_eval:
         raise ValueError("strict MT evaluation requires --dynamic_object and object metadata in every motion clip")
     strict_sites = motion.evaluation_site_p is not None and bool(motion.evaluation_tip_indices) and bool(motion.evaluation_keypoint_indices)
@@ -225,7 +230,10 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
             context = pi.encode_context(torch.cat((hist, tactile_hist), -1))[0]
         else:
             context = None
-        a = pi(hist, motion.goal(env.f, K), context=context)
+        if privileged_object:
+            obj = flashdex_object_features(env.object_state())
+            object_hist = obj.unsqueeze(1).repeat(1, Hh, 1) if object_hist is None else torch.cat((object_hist[:, 1:], obj.unsqueeze(1)), 1)
+        a = pi(hist, motion.goal(env.f, K), context=context, object_hist=object_hist)
         alive = ~env.done_eval.clone()
         accumulate_metrics(env.f, alive, steps, S, save=bool(record))
         if record:

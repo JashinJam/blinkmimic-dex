@@ -72,6 +72,23 @@ def flatten_state(S) -> torch.Tensor:
     return torch.cat((p, mat_to_quat(R), v, w, q, qd), -1)
 
 
+def flashdex_object_features(object_state: torch.Tensor) -> torch.Tensor:
+    """Convert the training object slot to FlashDex's privileged observation layout.
+
+    BlinkMimic stores relative position, rotation vector, relative linear velocity,
+    relative angular velocity, and an active mask. FlashDex exposes position,
+    quaternion, linear velocity, and angular velocity in the current wrist frame.
+    The active mask is omitted because BlinkMimic selects one active object per env.
+    """
+    if object_state.shape[-1] != 13:
+        raise ValueError(f"expected 13-dimensional object state, got {object_state.shape[-1]}")
+    return torch.cat((
+        object_state[..., :3],
+        mat_to_quat(so3_exp(object_state[..., 3:6])),
+        object_state[..., 6:12],
+    ), -1)
+
+
 def unflatten_state(x: torch.Tensor):
     J = (x.shape[-1] - 13) // 2
     return x[..., 0:3], quat_to_mat(x[..., 3:7]), x[..., 7:10], x[..., 10:13], x[..., 13 : 13 + J], x[..., 13 + J :]

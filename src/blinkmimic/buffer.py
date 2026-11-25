@@ -132,6 +132,8 @@ class ReplayBuffer:
         start = {k: self.data[k][row, env] for k in keys + (("obs_state",) if stateful else ())}
         hist_keys = ("s", "a_prev", "xi", "f")
         hist_d = {k: self.data[k][hrows, henv] for k in hist_keys + (("o",) if stateful else ())}
+        if "object_s" in self.data:
+            hist_d["object_s"] = self.data["object_s"][hrows, henv]
         if "tactile" in self.data:
             hist_d["tactile"] = self.data["tactile"][hrows, henv]
         return start, hist_d
