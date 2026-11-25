@@ -158,6 +158,10 @@ parser.add_argument("--object_rel_reward", type=float, default=0.0,
                     help="dense hand-object relative-position reward weight used only during training")
 parser.add_argument("--object_rel_std", type=float, default=0.05,
                     help="standard deviation in metres for the hand-object relative-position reward")
+parser.add_argument("--object_pose_reward", type=float, default=0.0,
+                    help="bounded dynamic-object pose reward weight (position 3 cm, orientation 30 deg)")
+parser.add_argument("--object_pose_pos_std", type=float, default=0.03)
+parser.add_argument("--object_pose_rot_std", type=float, default=0.5235987755982988)
 parser.add_argument("--wuji_reward_scale", type=float, default=5.0,
                     help="numerical scale for reward_profile=wuji_v1, relative to the released per-step reward")
 parser.add_argument("--wuji_action_smooth_weight", type=float, default=-0.05,
@@ -186,6 +190,8 @@ if args.dynamic_object and args.object_rel_reward and not args.wm_object_state:
     raise ValueError("--object_rel_reward currently compares against the recorded object reference; leave it at 0 for dynamic runs")
 if args.reward_profile == "wuji_v1" and args.object_rel_reward:
     raise ValueError("--reward_profile wuji_v1 cannot be combined with --object_rel_reward")
+if args.reward_profile == "wuji_v1" and args.object_pose_reward:
+    raise ValueError("--reward_profile wuji_v1 cannot be combined with --object_pose_reward")
 if args.reward_profile == "wuji_v1" and args.dynamic_object and not args.wm_object_state:
     raise ValueError("--reward_profile wuji_v1 with dynamic objects requires --wm_object_state")
 if args.reward_profile == "wuji_v1" and args.wuji_reward_scale <= 0:
@@ -253,6 +259,9 @@ layout = XiLayout(robot, dev)
 normalize_xi = layout.normalize
 reward_cfg = RewardCfg(profile=args.reward_profile, w_object_rel=args.object_rel_reward,
                        object_rel_std=args.object_rel_std * args.wuji_reward_std_mult,
+                       w_object_pose=args.object_pose_reward,
+                       object_pose_pos_std=args.object_pose_pos_std * args.wuji_reward_std_mult,
+                       object_pose_rot_std=args.object_pose_rot_std * args.wuji_reward_std_mult,
                        wuji_object_pos_std=0.03 * args.wuji_reward_std_mult,
                        wuji_object_rot_std=0.5235987755982988 * args.wuji_reward_std_mult,
                        wuji_hand_tracking_std=0.08 * args.wuji_reward_std_mult,

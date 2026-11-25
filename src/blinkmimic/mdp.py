@@ -51,6 +51,9 @@ class RewardCfg:
     w_joint_limit: float = -2.0
     w_object_rel: float = 0.0
     object_rel_std: float = 0.05
+    w_object_pose: float = 0.0
+    object_pose_pos_std: float = 0.03
+    object_pose_rot_std: float = 0.5235987755982988  # 30 degrees in radians
     soft_limit_factor: float = 0.9
     term_height: float = 0.25
     term_tilt: float = 0.8
@@ -246,6 +249,21 @@ class MDP:
             ) * c.wuji_reward_scale * CONTROL_DT
         else:
             r = (r_track + c.w_action_rate * r_rate + c.w_joint_limit * r_lim) * CONTROL_DT
+        if c.w_object_pose:
+            if m.object_p is None or m.object_R is None:
+                raise ValueError("object-pose reward requires motion files with object_pos/object_quat_wxyz")
+            if object_state is not None:
+                cur_obj_p = p + mv3(R, object_state[..., :3])
+                cur_obj_R = mm3(R, so3_exp(object_state[..., 3:6]))
+            else:
+                cur_obj_p, cur_obj_R = m.object_p[f], m.object_R[f]
+            e_pose_p = ((cur_obj_p - m.object_p[f]) ** 2).sum(-1)
+            e_pose_R = rot_angle_sq(cur_obj_R, m.object_R[f])
+            r_object_pose = 0.5 * (
+                torch.exp(-e_pose_p / c.object_pose_pos_std**2)
+                + torch.exp(-e_pose_R / c.object_pose_rot_std**2)
+            )
+            r = r + c.w_object_pose * r_object_pose * CONTROL_DT
         if c.w_object_rel:
             if c.profile == "wuji_v1":
                 raise ValueError("wuji_v1 and --object_rel_reward are mutually exclusive")
@@ -286,6 +304,8 @@ class MDP:
             }
             if c.w_object_rel:
                 out["object_rel"] = e_obj
+            if c.w_object_pose:
+                out["object_pose"] = r_object_pose
             if c.profile == "wuji_v1":
                 out.update({
                     "wuji_object_pose": r_obj_pose,
