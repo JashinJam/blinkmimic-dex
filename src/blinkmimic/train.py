@@ -69,6 +69,8 @@ parser.add_argument("--bin_fix", action="store_true",
                     help="correct per-bin reset statistics when several episodes of one step share a bin (env.py _bin_ema)")
 parser.add_argument("--pi_lr_mult", type=float, default=1.0,
                     help="policy learning rate = --lr x this (world model and critic keep --lr)")
+parser.add_argument("--critic_lr_mult", type=float, default=1.0,
+                    help="critic learning rate = --lr x this (world model keeps --lr)")
 parser.add_argument("--lr_decay_ret", type=float, default=0.0,
                     help="progress-triggered decay of --pi_lr_mult (0 = off): once the logged training return (ep_ret_norm) "
                          "reaches this, the policy LR multiplier ramps linearly to 1 over --lr_decay_len iterations")
@@ -1056,10 +1058,11 @@ for it in range(start_it, args.iterations):
         pi_mult = args.pi_lr_mult + (1.0 - args.pi_lr_mult) * min(1.0, (it - DECAY_AT[0]) / max(args.lr_decay_len, 1))
     for o in (opt_wm, opt_pi, opt_v):
         for gparam in o.param_groups:
+            mult = pi_mult if o is opt_pi else (args.critic_lr_mult if o is opt_v else 1.0)
             if torch.is_tensor(gparam["lr"]):
-                gparam["lr"].fill_(lr * (pi_mult if o is opt_pi else 1.0))
+                gparam["lr"].fill_(lr * mult)
             else:
-                gparam["lr"] = lr * (pi_mult if o is opt_pi else 1.0)
+                gparam["lr"] = lr * mult
     step_acc += 1.0 / args.utd
     n = int(step_acc)
     step_acc -= n
