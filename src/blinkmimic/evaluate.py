@@ -32,6 +32,8 @@ parser.add_argument("--object_mjcf_dir", type=str, default=None,
                     help="directory containing <object_id>/.isaac_usd/blinkmimic_{dynamic,reference}.xml")
 parser.add_argument("--dynamic_object", action="store_true",
                     help="use a free-root collidable object and leave it to physics after reset")
+parser.add_argument("--object_ref_velocity", action="store_true",
+                    help="initialize dynamic-object reset velocity from finite differences of the recorded object pose")
 parser.add_argument("--every", type=int, default=1, help="evaluate every n-th checkpoint")
 parser.add_argument("--dr_from", type=str, default=None, help="evaluate under this robot's training randomization ('self': own)")
 parser.add_argument("--dr_parts", type=str, default="all", choices=["all", "dynamics", "sensing"],
@@ -328,7 +330,8 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
 
 sim_cfg = make_sim(robot, object_count=object_count)
 env = TrackingSim(sim_cfg, N, robot, motion, mdp, dev, eval_mode=True, randomize=args.dr_from is not None,
-                  object_mjcf=args.object_mjcf, dynamic_object=args.dynamic_object, object_mjcfs=object_mjcfs)
+                  object_mjcf=args.object_mjcf, dynamic_object=args.dynamic_object, object_mjcfs=object_mjcfs,
+                  object_ref_velocity=args.object_ref_velocity)
 if args.ckpt:
     ck = torch.load(args.ckpt, map_location=dev)
     res = evaluate(env, ck, args.record)

@@ -13,6 +13,8 @@ parser.add_argument("--object_mjcf_dir", type=str, default=None,
                     help="directory containing <object_id>/.isaac_usd/blinkmimic_{dynamic,reference}.xml")
 parser.add_argument("--dynamic_object", action="store_true",
                     help="treat object_mjcf as a free-root collidable object and leave it to physics after reset")
+parser.add_argument("--object_ref_velocity", action="store_true",
+                    help="initialize dynamic-object reset velocity from finite differences of the recorded object pose")
 parser.add_argument("--object_rel_reward", type=float, default=0.0,
                     help="optional dense hand-object relative-position reward weight")
 parser.add_argument("--object_rel_std", type=float, default=0.05,
@@ -60,7 +62,8 @@ mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev),
 object_mjcfs = resolve_object_mjcfs(args.object_mjcf_dir, motion.clip_object_ids, args.dynamic_object)
 object_count = len(object_mjcfs) if object_mjcfs is not None else int(args.object_mjcf is not None)
 env = TrackingSim(make_sim(robot, object_count=object_count), args.num_envs, robot, motion, mdp, dev, eval_mode=True,
-                  object_mjcf=args.object_mjcf, dynamic_object=args.dynamic_object, object_mjcfs=object_mjcfs)
+                  object_mjcf=args.object_mjcf, dynamic_object=args.dynamic_object, object_mjcfs=object_mjcfs,
+                  object_ref_velocity=args.object_ref_velocity)
 if args.object_mjcf or object_mjcfs:
     if motion.object_p is None:
         raise ValueError("--object_mjcf requires motion files with object_pos/object_quat_wxyz")

@@ -137,6 +137,8 @@ parser.add_argument("--object_mjcf_dir", type=str, default=None,
                     help="directory containing <object_id>/.isaac_usd/blinkmimic_{dynamic,reference}.xml")
 parser.add_argument("--dynamic_object", action="store_true",
                     help="use a free-root collidable object and leave it to physics after reset")
+parser.add_argument("--object_ref_velocity", action="store_true",
+                    help="initialize dynamic-object reset velocity from finite differences of the recorded object pose")
 parser.add_argument("--task_object_fail_m", type=float, default=None,
                     help="terminate a dynamic training episode when object translation error exceeds this metres")
 parser.add_argument("--task_object_fail_grace_steps", type=int, default=15,
@@ -685,7 +687,8 @@ env = TrackingSim(sim_cfg, args.num_envs, robot, motion, mdp, dev, gamma=args.ga
                   bin_fix=args.bin_fix, object_mjcf=args.object_mjcf, dynamic_object=args.dynamic_object,
                   object_mjcfs=object_mjcfs, allow_nonfinite_reset=args.nonfinite_reset,
                   task_object_fail_m=args.task_object_fail_m,
-                  task_object_fail_grace_steps=args.task_object_fail_grace_steps)
+                  task_object_fail_grace_steps=args.task_object_fail_grace_steps,
+                  object_ref_velocity=args.object_ref_velocity)
 if INIT_BINS is not None:  # --resume: the checkpoint's reset-sampler statistics (episodes already running keep their start)
     env.bin_G.copy_(INIT_BINS["bin_G"]), env.bin_fail.copy_(INIT_BINS["bin_fail"]), env.bin_w_avg.copy_(INIT_BINS["bin_w_avg"])
 buffer = ReplayBuffer(args.buffer_steps, args.num_envs, dev, J, layout.dim,
@@ -867,7 +870,8 @@ if EPROBE:
     penv = TrackingSim(make_sim(robot, object_count=object_count), P_EP, robot, motion, mdp, dev, eval_mode=True, randomize=False, reset_noise=False,
                        object_mjcf=args.object_mjcf, dynamic_object=args.dynamic_object, object_mjcfs=object_mjcfs,
                        task_object_fail_m=args.task_object_fail_m,
-                       task_object_fail_grace_steps=args.task_object_fail_grace_steps)
+                       task_object_fail_grace_steps=args.task_object_fail_grace_steps,
+                       object_ref_velocity=args.object_ref_velocity)
     EP_FAIL = torch.zeros(motion.num_bins, device=dev)  # decayed counts of first failures per bin
     # bin b -> the next bin of the same clip (or itself at the clip end): walking it --eprobe_win times spreads a failure
     # weight back over the window before it

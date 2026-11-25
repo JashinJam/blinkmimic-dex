@@ -172,7 +172,8 @@ class TrackingSim:
                  reset_noise: bool = True, randomize: bool | None = None, fail_reset: float = 0.0, bin_fix: bool = False,
                  object_mjcf: str | None = None, dynamic_object: bool = False,
                  object_mjcfs: dict[str, str] | None = None, allow_nonfinite_reset: bool = False,
-                 task_object_fail_m: float | None = None, task_object_fail_grace_steps: int = 15):  # fmt: skip
+                 task_object_fail_m: float | None = None, task_object_fail_grace_steps: int = 15,
+                 object_ref_velocity: bool = False):  # fmt: skip
         """``randomize`` (default: not eval_mode) switches domain randomization, observation noise and
         delay, and pushes; ``eval_mode`` switches evaluation bookkeeping (no auto-reset, episode starts
         exactly on the reference)."""
@@ -195,6 +196,7 @@ class TrackingSim:
         self.allow_nonfinite_reset = bool(allow_nonfinite_reset)
         self.task_object_fail_m = task_object_fail_m
         self.task_object_fail_grace_steps = int(task_object_fail_grace_steps)
+        self.object_ref_velocity = bool(object_ref_velocity)
         if self.task_object_fail_m is not None and (not self.dynamic_object or not self.objects):
             raise ValueError("task_object_fail_m requires a dynamic object")
         # Contact channels are fixed from the compiled model.  The deployed tactile branch only
@@ -314,9 +316,13 @@ class TrackingSim:
                 # A dynamic object is initialized at the recorded pose and then left to physics.  The
                 # motion files do not yet carry object velocity, so the first dynamic smoke uses zero
                 # initial velocity and does not write the object again during step().
-                obj.write_root_state_to_sim(
-                    torch.cat((pose, torch.zeros(len(env_ids), 6, device=self.device)), -1), env_ids=env_ids
-                )
+                if self.object_ref_velocity:
+                    if self.motion.object_v is None or self.motion.object_w is None:
+                        raise ValueError("object_ref_velocity requires object motion metadata")
+                    velocity = torch.cat((self.motion.object_v[frames], self.motion.object_w[frames]), -1)
+                else:
+                    velocity = torch.zeros(len(env_ids), 6, device=self.device)
+                obj.write_root_state_to_sim(torch.cat((pose, velocity), -1), env_ids=env_ids)
 
     def _write_reference_root(self, frames: torch.Tensor, env_ids: torch.Tensor | None = None,
                               next_frames: torch.Tensor | None = None, fraction: torch.Tensor | None = None) -> None:

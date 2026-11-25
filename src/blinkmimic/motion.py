@@ -93,8 +93,24 @@ class MotionLib:
         if object_mode:
             self.object_p = cat(object_ps)
             self.object_R = quat_to_mat(cat(object_qs))
+            # Dynamic-object resets need the velocity implied by the recorded
+            # object trajectory.  Keeping this beside the resampled pose makes
+            # the reset convention explicit; callers may still choose the
+            # historical zero-velocity reset for an A/B comparison.
+            object_v, object_w = [], []
+            for p, R in zip(object_ps, object_qs):
+                RR = quat_to_mat(R)
+                object_v.append(_gradient(p, CONTROL_DT))
+                w = torch.zeros_like(p)
+                w[1:-1] = so3_log(RR[2:] @ RR[:-2].transpose(-1, -2)) / (2 * CONTROL_DT)
+                w[0] = so3_log(RR[1] @ RR[0].T) / CONTROL_DT
+                w[-1] = so3_log(RR[-1] @ RR[-2].T) / CONTROL_DT
+                object_w.append(w)
+            self.object_v = cat(object_v)
+            self.object_w = cat(object_w)
         else:
             self.object_p = self.object_R = None
+            self.object_v = self.object_w = None
         with torch.no_grad():
             bp, bR, bv, bw, eval_site_p = [], [], [], [], []
             for s in range(0, self.num_frames, 65536):
