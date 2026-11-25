@@ -316,9 +316,7 @@ class TrackingSim:
             if obj.is_mocap:
                 obj.write_mocap_pose_to_sim(pose, env_ids=env_ids)
             elif self.dynamic_object:
-                # A dynamic object is initialized at the recorded pose and then left to physics.  The
-                # motion files do not yet carry object velocity, so the first dynamic smoke uses zero
-                # initial velocity and does not write the object again during step().
+                # The active object is initialized at the recorded pose and then left to physics.
                 if self.object_ref_velocity:
                     if self.motion.object_v is None or self.motion.object_w is None:
                         raise ValueError("object_ref_velocity requires object motion metadata")
@@ -326,6 +324,29 @@ class TrackingSim:
                 else:
                     velocity = torch.zeros(len(env_ids), 6, device=self.device)
                 obj.write_root_state_to_sim(torch.cat((pose, velocity), -1), env_ids=env_ids)
+
+    def _hold_inactive_objects(self) -> None:
+        """Keep staged dynamic assets out of gravity and the ground/contact solver.
+
+        A scene contains one free-root entity for every object identity so clips can
+        share a compiled simulator.  Only ``active_object_index`` participates in a
+        transition; the other entities are teleported back to their separated staging
+        poses after each control step.  Without this, a staged body eventually falls
+        onto the plane and consumes the shared constraint budget.
+        """
+        if not self.dynamic_object or len(self.objects) <= 1:
+            return
+        for i, obj in enumerate(self.objects):
+            ids = (self.active_object_index != i).nonzero(as_tuple=False).flatten()
+            if len(ids) == 0:
+                continue
+            pose = torch.zeros((len(ids), 7), device=self.device)
+            pose[:, 0] = 100.0 + 10.0 * i
+            pose[:, 2] = 100.0
+            pose[:, :3] += self.scene.env_origins[ids]
+            obj.write_root_state_to_sim(
+                torch.cat((pose, torch.zeros((len(ids), 6), device=self.device)), -1), env_ids=ids
+            )
 
     def _write_reference_root(self, frames: torch.Tensor, env_ids: torch.Tensor | None = None,
                               next_frames: torch.Tensor | None = None, fraction: torch.Tensor | None = None) -> None:
@@ -702,6 +723,7 @@ class TrackingSim:
                 gyro, accel = self._imu_site() if self.spec.sensing.imu is not None else (None, None)
                 self._obs_state = self.pipe.filter_update(self._obs_state, self.robot.data.joint_vel, gyro, accel, self.xi,
                                                           PHYSICS_DT, noise=self.randomize)  # fmt: skip
+        self._hold_inactive_objects()
         if self.spec.kinematic_root:
             self.sim.forward()
         S1 = self.state()
