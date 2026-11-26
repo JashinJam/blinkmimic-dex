@@ -152,6 +152,8 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
     object_hist = None
     traj = {"root_p": [], "root_quat": [], "q": [], "f": [], "alive": []}
     dynamic_object_eval = bool(args.dynamic_object and env.objects and motion.object_p is not None)
+    if record and dynamic_object_eval:
+        traj["object_q"] = []
     if privileged_object and not dynamic_object_eval:
         raise ValueError("privileged Actor evaluation requires a dynamic object")
     if args.success_criterion == "mt" and not dynamic_object_eval:
@@ -244,6 +246,8 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
         if record:
             traj["root_p"].append(S[0].cpu()), traj["root_quat"].append(mat_to_quat(S[1]).cpu())
             traj["q"].append(S[4].cpu()), traj["f"].append(env.f.cpu()), traj["alive"].append(alive.cpu())
+            if dynamic_object_eval:
+                traj["object_q"].append(active_object_q().cpu())
         out = env.step(a)
         ret += torch.where(alive, out["r"], 0.0)
         steps += alive.float()
@@ -322,7 +326,9 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
         res["max_object_pos_error_m"] = float(object_max_pos.max().item())
         res["max_object_rot_error_deg"] = float(torch.rad2deg(object_max_rot).max().item())
     if record:
-        np.savez_compressed(record, names=np.array(motion.names), **{k: torch.stack(v).numpy() for k, v in traj.items()},
+        np.savez_compressed(record, names=np.array(motion.names), object_ids=np.array(motion.clip_object_ids),
+                            ref_object_p=motion.object_p.cpu().numpy(), ref_object_R=motion.object_R.cpu().numpy(),
+                            **{k: torch.stack(v).numpy() for k, v in traj.items()},
                             ref_root_p=motion.root_p.cpu().numpy(), ref_root_R=motion.root_R.cpu().numpy(), ref_q=motion.q.cpu().numpy(),
                             clip_start=motion.clip_start.cpu().numpy(), clip_len=motion.clip_len.cpu().numpy())  # fmt: skip
     return res
