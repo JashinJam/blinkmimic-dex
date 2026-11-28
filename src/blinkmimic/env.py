@@ -8,6 +8,8 @@ reference-motion states drawn by return-based bin sampling (SuperMimic paper App
 
 from __future__ import annotations
 
+import os
+
 import torch
 import mujoco
 import mujoco_warp as mjwarp
@@ -173,7 +175,8 @@ class TrackingSim:
                  object_mjcf: str | None = None, dynamic_object: bool = False,
                  object_mjcfs: dict[str, str] | None = None, allow_nonfinite_reset: bool = False,
                  task_object_fail_m: float | None = None, task_object_fail_grace_steps: int = 15,
-                 object_ref_velocity: bool = False):  # fmt: skip
+                 object_ref_velocity: bool = False, action_mode: str = "legacy",
+                 residual_scale: float = 0.5, residual_clip: float = 0.6, residual_ema: float = 0.5):  # fmt: skip
         """``randomize`` (default: not eval_mode) switches domain randomization, observation noise and
         delay, and pushes; ``eval_mode`` switches evaluation bookkeeping (no auto-reset, episode starts
         exactly on the reference)."""
@@ -259,6 +262,19 @@ class TrackingSim:
         dev = self.device
         self.default_q = self.robot.data.default_joint_pos[0].clone()
         self.alpha = torch.tensor(robot.action_scale_list(), device=dev)
+
+        # Action parameterization. legacy: target = default_q + joint_offset + alpha * a (policy output
+        # includes the reference skip). dex_residual: target = q_ref + ema-filtered, clipped radian residual.
+        if action_mode not in ("legacy", "dex_residual"):
+            raise ValueError(f"unknown action_mode {action_mode!r}")
+        self.action_mode = action_mode
+        self.residual_scale = float(residual_scale)
+        self.residual_clip = float(residual_clip)
+        self.residual_ema = float(residual_ema)
+        if not 0.0 <= self.residual_ema <= 1.0:
+            raise ValueError("residual_ema must be in [0, 1]")
+        self.residual_prev = torch.zeros(self.N, self.J, device=dev)
+        self._dbg_action = False
 
         # ---- sim context xi (layout in blinkmimic.dr; paper setup: friction, joint offsets, com offset) ----
         self.layout = XiLayout(robot, dev)
@@ -545,6 +561,8 @@ class TrackingSim:
         self.f[env_ids] = frames
         self.ep_step.index_fill_(0, env_ids, 0)  # index_fill_: no host sync (see _dev_scalar)
         self.a_prev.index_fill_(0, env_ids, 0.0)
+        if self.action_mode == "dex_residual":
+            self.residual_prev.index_fill_(0, env_ids, 0.0)
         self.start_bin[env_ids] = bins
         self.ep_disc_ret.index_fill_(0, env_ids, 0.0)
         self.ep_ret.index_fill_(0, env_ids, 0.0)
@@ -616,6 +634,8 @@ class TrackingSim:
         self.f.copy_(torch.where(d, frames, self.f))
         self.ep_step.masked_fill_(d, 0)
         self.a_prev.masked_fill_(d1, 0.0)
+        if self.action_mode == "dex_residual":
+            self.residual_prev.masked_fill_(d1, 0.0)
         self.start_bin.copy_(torch.where(d, bins, self.start_bin))
         self.ep_disc_ret.masked_fill_(d, 0.0)
         self.ep_ret.masked_fill_(d, 0.0)
@@ -715,7 +735,22 @@ class TrackingSim:
         xi = self.xi.clone()
         a_prev = self.a_prev.clone()
         ep_step = self.ep_step.clone()
-        target = self.default_q + xi[:, 1 : 1 + self.J] + self.alpha * a
+        if self.action_mode == "dex_residual":
+            # a_net in [-1, 1] through tanh; the simulator owns the reference and the residual units are radians.
+            raw = torch.clamp(self.residual_scale * torch.tanh(a), -self.residual_clip, self.residual_clip)
+            residual = self.residual_ema * raw + (1.0 - self.residual_ema) * self.residual_prev
+            target = self.motion.q[f] + residual
+            act = raw
+            if os.environ.get("BLINKMIMIC_DEBUG_ACTION") == "1" and not self._dbg_action:
+                self._dbg_action = True
+                rate = float(((raw - a_prev) ** 2).sum(-1).mean())
+                print(f"[action] q_ref[0,:4]={self.motion.q[f][0, :4].tolist()} raw={raw[0, :4].tolist()} "
+                      f"residual={residual[0, :4].tolist()} target={target[0, :4].tolist()} "
+                      f"|target-q_ref-residual|={float((target - self.motion.q[f] - residual).abs().max()):.2e} "
+                      f"action_rate(raw)={rate:.3e}", flush=True)
+        else:
+            target = self.default_q + xi[:, 1 : 1 + self.J] + self.alpha * a
+            act = a
         self.robot.set_joint_position_target(target)
         clip_end = self.motion.clip_end[self.motion.clip_id[f]]
         f1 = torch.minimum(f + 1, clip_end)
@@ -739,7 +774,7 @@ class TrackingSim:
         tactile1 = self.tactile_obs() if self.dynamic_object else None
         if self.objects and self.objects[0].is_mocap:
             self._write_object_pose(f1, torch.arange(self.N, device=self.device))
-        r, terms = self.mdp.reward(S1, f1, a, a_prev, terms=True, object_state=object_s1)
+        r, terms = self.mdp.reward(S1, f1, act, a_prev, terms=True, object_state=object_s1)
         term = self.mdp.termination(S1, f1)
         task_object_fail = torch.zeros_like(term)
         if self.task_object_fail_m is not None:
@@ -750,7 +785,7 @@ class TrackingSim:
         timeout = (f1 >= clip_end) | (ep_step + 1 >= self.max_episode_steps)
         done = term | timeout
         out = {
-            "s": flatten_state(S), "a": a.clone(), "a_prev": a_prev, "f": f, "s1": flatten_state(S1), "r": r,
+            "s": flatten_state(S), "a": act.clone(), "a_prev": a_prev, "f": f, "s1": flatten_state(S1), "r": r,
             "term": term, "done": done, "ep_step": ep_step, "xi": xi, "terms": terms, "cut": done,
             "task_object_fail": task_object_fail,
         }  # fmt: skip
@@ -794,7 +829,9 @@ class TrackingSim:
         self.ep_ret += r
         self.f = f1
         self.ep_step = ep_step + 1
-        self.a_prev = a.clone()
+        self.a_prev = act.clone()
+        if self.action_mode == "dex_residual":
+            self.residual_prev = residual
         return out
 
     def step_tail(self, out: dict) -> dict:

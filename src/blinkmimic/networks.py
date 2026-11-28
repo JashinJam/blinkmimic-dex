@@ -370,6 +370,10 @@ def policy_ref_skip(a_: dict, robot):
     """Policy(ref_skip=...) argument of a run with the training arguments ``a_`` (None without --pi_ref_skip)."""
     if not a_.get("pi_ref_skip", False):
         return None
+    if a_.get("action_mode", "legacy") == "dex_residual":
+        # The simulator adds q_ref to the (filtered) residual itself, so the policy must output the
+        # raw residual only; the reference-skip path inside the policy would double-count q_ref.
+        return None
     from .motion import GOAL_Q_OFFSET
 
     return (GOAL_Q_OFFSET, robot.default_joint_pos_list(), robot.action_scale_list())

@@ -46,6 +46,11 @@ parser.add_argument("--mt_grace_steps", type=int, default=15,
                     help="steps skipped before strict metrics and early object failure are accumulated")
 parser.add_argument("--object_early_fail_m", type=float, default=0.20,
                     help="object translation error that records an early task failure")
+parser.add_argument("--action_mode", type=str, default="legacy", choices=["legacy", "dex_residual"],
+                    help="must match the checkpoint's action parameterization")
+parser.add_argument("--action_residual_scale", type=float, default=0.5)
+parser.add_argument("--action_residual_clip", type=float, default=0.6)
+parser.add_argument("--action_residual_ema", type=float, default=0.5)
 args = parser.parse_args()
 
 # Frozen dynamic-object task-success thresholds. These are deliberately separate
@@ -337,7 +342,9 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
 sim_cfg = make_sim(robot, object_count=object_count)
 env = TrackingSim(sim_cfg, N, robot, motion, mdp, dev, eval_mode=True, randomize=args.dr_from is not None,
                   object_mjcf=args.object_mjcf, dynamic_object=args.dynamic_object, object_mjcfs=object_mjcfs,
-                  object_ref_velocity=args.object_ref_velocity)
+                  object_ref_velocity=args.object_ref_velocity,
+                  action_mode=args.action_mode, residual_scale=args.action_residual_scale,
+                  residual_clip=args.action_residual_clip, residual_ema=args.action_residual_ema)
 if args.ckpt:
     ck = torch.load(args.ckpt, map_location=dev)
     res = evaluate(env, ck, args.record)

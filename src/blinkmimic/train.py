@@ -81,6 +81,11 @@ parser.add_argument("--lr_decay_by", type=int, default=0,
 parser.add_argument("--ref_contact_fix", action="store_true",
                     help="reference foot contact of the training contact reward from a per-clip calibrated floor "
                          "(height < 5th-percentile + 1.5 cm and horizontal speed < 0.5 m/s) instead of a fixed 4.5 cm")
+parser.add_argument("--action_mode", type=str, default="legacy", choices=["legacy", "dex_residual"],
+                    help="legacy: absolute joint target from alpha-scaled policy output; dex_residual: q_ref + clipped/EMA radian residual")
+parser.add_argument("--action_residual_scale", type=float, default=0.5, help="--action_mode dex_residual: residual = scale * tanh(a_net)")
+parser.add_argument("--action_residual_clip", type=float, default=0.6, help="--action_mode dex_residual: residual clamp in radians")
+parser.add_argument("--action_residual_ema", type=float, default=0.5, help="--action_mode dex_residual: residual EMA coefficient (0.5 = half new)")
 parser.add_argument("--pi_ref_skip", action="store_true",
                     help="reference-action skip connection, a = (q_ref(f+1) - q0) / alpha + network output")
 parser.add_argument("--eprobe_share", type=float, default=0.0,
@@ -697,7 +702,15 @@ env = TrackingSim(sim_cfg, args.num_envs, robot, motion, mdp, dev, gamma=args.ga
                   object_mjcfs=object_mjcfs, allow_nonfinite_reset=args.nonfinite_reset,
                   task_object_fail_m=args.task_object_fail_m,
                   task_object_fail_grace_steps=args.task_object_fail_grace_steps,
-                  object_ref_velocity=args.object_ref_velocity)
+                  object_ref_velocity=args.object_ref_velocity,
+                  action_mode=args.action_mode,
+                  residual_scale=args.action_residual_scale,
+                  residual_clip=args.action_residual_clip,
+                  residual_ema=args.action_residual_ema)
+if args.action_mode == "dex_residual":
+    print(f"action_mode=dex_residual | scale={args.action_residual_scale} clip={args.action_residual_clip} rad "
+          f"ema={args.action_residual_ema} | target = q_ref + residual", flush=True)
+
 if INIT_BINS is not None:  # --resume: the checkpoint's reset-sampler statistics (episodes already running keep their start)
     env.bin_G.copy_(INIT_BINS["bin_G"]), env.bin_fail.copy_(INIT_BINS["bin_fail"]), env.bin_w_avg.copy_(INIT_BINS["bin_w_avg"])
 buffer = ReplayBuffer(args.buffer_steps, args.num_envs, dev, J, layout.dim,
