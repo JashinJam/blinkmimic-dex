@@ -165,6 +165,8 @@ parser.add_argument("--object_rel_std", type=float, default=0.05,
                     help="standard deviation in metres for the hand-object relative-position reward")
 parser.add_argument("--object_pose_reward", type=float, default=0.0,
                     help="bounded dynamic-object pose reward weight (position 3 cm, orientation 30 deg)")
+parser.add_argument("--object_pose_mix", type=float, default=0.0,
+                    help="move this share of the BlinkMimic tracking reward budget to object pose")
 parser.add_argument("--object_pose_pos_std", type=float, default=0.03)
 parser.add_argument("--object_pose_rot_std", type=float, default=0.5235987755982988)
 parser.add_argument("--wuji_reward_scale", type=float, default=5.0,
@@ -174,7 +176,7 @@ parser.add_argument("--wuji_action_smooth_weight", type=float, default=-0.05,
 parser.add_argument("--wuji_reward_std_mult", type=float, default=1.0,
                     help="multiplier for Wuji Gaussian reward widths; 1.0 keeps the reported thresholds")
 parser.add_argument("--reward_term_log", action="store_true",
-                    help="append raw Wuji reward-term means to train_log.csv for bounded reward diagnostics")
+                    help="append reward-term means to train_log.csv for bounded reward diagnostics")
 parser.add_argument("--log_dir", type=str, default=os.path.join(REPO, "logs", "run"))
 parser.add_argument("--seed", type=int, default=0)
 parser.add_argument("--resume", type=str, default=None)
@@ -197,6 +199,11 @@ if args.reward_profile == "wuji_v1" and args.object_rel_reward:
     raise ValueError("--reward_profile wuji_v1 cannot be combined with --object_rel_reward")
 if args.reward_profile == "wuji_v1" and args.object_pose_reward:
     raise ValueError("--reward_profile wuji_v1 cannot be combined with --object_pose_reward")
+if not 0.0 <= args.object_pose_mix < 1.0:
+    raise ValueError("--object_pose_mix must be in [0, 1)")
+if args.object_pose_mix and (args.reward_profile != "blinkmimic" or args.object_pose_reward
+                             or not args.dynamic_object or not args.wm_object_state):
+    raise ValueError("--object_pose_mix requires BlinkMimic with dynamic object state and no additive pose reward")
 if args.reward_profile == "wuji_v1" and args.dynamic_object and not args.wm_object_state:
     raise ValueError("--reward_profile wuji_v1 with dynamic objects requires --wm_object_state")
 if args.reward_profile == "wuji_v1" and args.wuji_reward_scale <= 0:
@@ -265,6 +272,7 @@ normalize_xi = layout.normalize
 reward_cfg = RewardCfg(profile=args.reward_profile, w_object_rel=args.object_rel_reward,
                        object_rel_std=args.object_rel_std * args.wuji_reward_std_mult,
                        w_object_pose=args.object_pose_reward,
+                       object_pose_mix=args.object_pose_mix,
                        object_pose_pos_std=args.object_pose_pos_std * args.wuji_reward_std_mult,
                        object_pose_rot_std=args.object_pose_rot_std * args.wuji_reward_std_mult,
                        wuji_object_pos_std=0.03 * args.wuji_reward_std_mult,
@@ -1082,7 +1090,8 @@ def eprobe_finish(it, lead, t0, fail_f):
     print(f"--eprobe it {it}: lead {lead} | {nf}/{P} failures {fl[:8]} | {time.time() - t0:.1f} s{lag}", flush=True)
 
 
-REWARD_TERM_NAMES = ("wuji_object_pose", "wuji_hand_object", "wuji_hand_tracking", "wuji_action_smooth")
+REWARD_TERM_NAMES = (("track", "object_pose", "object_rel", "action_rate", "joint_limit") if args.object_pose_mix else
+                     ("wuji_object_pose", "wuji_hand_object", "wuji_hand_tracking", "wuji_action_smooth"))
 stats = {"r": [], "ep_len": [], "ep_ret": [], "term": [], "task_fail": [], "done": []}
 if args.reward_term_log:
     stats.update({name: [] for name in REWARD_TERM_NAMES})

@@ -68,6 +68,7 @@ class RewardCfg:
     # released reward. The four positive weights sum to one, while the released
     # reward has five unit-equivalent components before CONTROL_DT.
     wuji_reward_scale: float = MAX_STEP_REWARD / CONTROL_DT
+    object_pose_mix: float = 0.0  # share of the BlinkMimic tracking budget transferred to object pose
 
 
 def flatten_state(S) -> torch.Tensor:
@@ -202,6 +203,8 @@ class MDP:
             + 0.5 * torch.exp(-e_rp / c.root_pos_std**2)
             + 0.5 * torch.exp(-e_ro / c.root_ori_std**2)
         )
+        if c.object_pose_mix:
+            r_track = r_track * (1.0 - c.object_pose_mix)
         r_rate = ((a - a_prev) ** 2).sum(-1)
         r_lim = (torch.relu(q - self.soft_hi) + torch.relu(self.soft_lo - q)).sum(-1)
         if c.profile == "wuji_v1":
@@ -249,9 +252,12 @@ class MDP:
             ) * c.wuji_reward_scale * CONTROL_DT
         else:
             r = (r_track + c.w_action_rate * r_rate + c.w_joint_limit * r_lim) * CONTROL_DT
-        if c.w_object_pose:
+        w_object_pose = c.w_object_pose + c.object_pose_mix * (MAX_STEP_REWARD / CONTROL_DT)
+        if w_object_pose:
             if m.object_p is None or m.object_R is None:
                 raise ValueError("object-pose reward requires motion files with object_pos/object_quat_wxyz")
+            if c.object_pose_mix and object_state is None:
+                raise ValueError("object_pose_mix requires actual or predicted object state")
             if object_state is not None:
                 cur_obj_p = p + mv3(R, object_state[..., :3])
                 cur_obj_R = mm3(R, so3_exp(object_state[..., 3:6]))
@@ -263,7 +269,7 @@ class MDP:
                 torch.exp(-e_pose_p / c.object_pose_pos_std**2)
                 + torch.exp(-e_pose_R / c.object_pose_rot_std**2)
             )
-            r = r + c.w_object_pose * r_object_pose * CONTROL_DT
+            r = r + w_object_pose * r_object_pose * CONTROL_DT
         if c.w_object_rel:
             if c.profile == "wuji_v1":
                 raise ValueError("wuji_v1 and --object_rel_reward are mutually exclusive")
@@ -304,7 +310,7 @@ class MDP:
             }
             if c.w_object_rel:
                 out["object_rel"] = e_obj
-            if c.w_object_pose:
+            if w_object_pose:
                 out["object_pose"] = r_object_pose
             if c.profile == "wuji_v1":
                 out.update({
