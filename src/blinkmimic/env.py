@@ -66,6 +66,11 @@ PHYSICS_DT = CONTROL_DT / DECIMATION
 TACTILE_DIM = 6  # palm, thumb, index, middle, ring, pinky contact channels
 
 
+def dex_raw_residual(action: torch.Tensor, scale: float, clip: float) -> torch.Tensor:
+    """Map policy logits to the unfiltered radian residual stored in replay."""
+    return torch.clamp(scale * torch.tanh(action), -clip, clip)
+
+
 def _object_cfg(path: str) -> EntityCfg:
     return EntityCfg(
         init_state=EntityCfg.InitialStateCfg(pos=(0.0, 0.0, 0.0), rot=(1.0, 0.0, 0.0, 0.0), joint_pos={}),
@@ -736,8 +741,7 @@ class TrackingSim:
         a_prev = self.a_prev.clone()
         ep_step = self.ep_step.clone()
         if self.action_mode == "dex_residual":
-            # a_net in [-1, 1] through tanh; the simulator owns the reference and the residual units are radians.
-            raw = torch.clamp(self.residual_scale * torch.tanh(a), -self.residual_clip, self.residual_clip)
+            raw = dex_raw_residual(a, self.residual_scale, self.residual_clip)
             residual = self.residual_ema * raw + (1.0 - self.residual_ema) * self.residual_prev
             target = self.motion.q[f] + residual
             act = raw

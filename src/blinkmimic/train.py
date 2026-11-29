@@ -233,7 +233,7 @@ import torch.nn as nn
 
 from blinkmimic.buffer import ReplayBuffer
 from blinkmimic.dr import XiLayout
-from blinkmimic.env import PHYSICS_DT, TACTILE_DIM, TrackingSim, make_sim, resolve_object_mjcfs
+from blinkmimic.env import PHYSICS_DT, TACTILE_DIM, TrackingSim, dex_raw_residual, make_sim, resolve_object_mjcfs
 from blinkmimic.kinematics import Kinematics
 from blinkmimic.mdp import MDP, RewardCfg, flashdex_object_error_features, flashdex_object_features, inv_dim, unflatten_state
 from blinkmimic.motion import CONTROL_DT, MotionLib
@@ -402,8 +402,16 @@ def _wm_err(S_hat, O_hat, s1, O1, mask):
     return (e * mask).sum() / s1.shape[0], e[:, -1]
 
 
-def _imag_step(S, O, o_hist, a_prev, f, xi, xi_n, g, context=None, object_hist=None):
+def _imag_action(o_hist, g, context, object_hist):
     a = pi(o_hist, g, context=context, object_hist=object_hist)
+    if args.action_mode == "dex_residual":
+        # Replay trains the model on bounded radians. Policy outputs are logits.
+        a = dex_raw_residual(a, args.action_residual_scale, args.action_residual_clip)
+    return a
+
+
+def _imag_step(S, O, o_hist, a_prev, f, xi, xi_n, g, context=None, object_hist=None):
+    a = _imag_action(o_hist, g, context, object_hist)
     if OBJECT_STATE_DIM:
         S1, O1 = wm.step(S, a, a_prev, xi_n, O)
     else:
@@ -419,7 +427,7 @@ def _imag_step(S, O, o_hist, a_prev, f, xi, xi_n, g, context=None, object_hist=N
 
 def _imag_step_sensed(S, O, o_hist, a_prev, f, xi, xi_n, g, st, context=None, object_hist=None):
     """Imagination step with the robot's stateful signal chain (filters, delay) at the control rate."""
-    a = pi(o_hist, g, context=context, object_hist=object_hist)
+    a = _imag_action(o_hist, g, context, object_hist)
     if OBJECT_STATE_DIM:
         S1, O1 = wm.step(S, a, a_prev, xi_n, O)
     else:
