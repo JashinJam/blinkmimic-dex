@@ -214,6 +214,8 @@ class TrackingSim:
         delay, and pushes; ``eval_mode`` switches evaluation bookkeeping (no auto-reset, episode starts
         exactly on the reference)."""
         self.device = device
+        if motion.human_commands is not None and not (robot.kinematic_root and action_mode == "dex_residual" and dynamic_object):
+            raise ValueError("human commands require a kinematic wrist, dex_residual, and a free dynamic object")
         scene_cfg = make_scene_cfg(robot, num_envs, object_mjcf, dynamic_object, object_mjcfs)
         context_mjcfs = context_mjcfs or {}
         fixture_paths = tuple(dict.fromkeys(context_mjcfs.values()))
@@ -477,8 +479,11 @@ class TrackingSim:
             w = torch.lerp(w, w_next, fraction.unsqueeze(-1))
             q0, q1 = mat_to_quat(R), mat_to_quat(R_next)
             R = quat_to_mat(quat_slerp(q0, q1, fraction))
+        self._write_wrist(p, mat_to_quat(R), v, w, env_ids)
+
+    def _write_wrist(self, p, q, v, w, env_ids=None):
         origins = self.scene.env_origins if env_ids is None else self.scene.env_origins[env_ids]
-        pose = torch.cat((p + origins, mat_to_quat(R)), -1)
+        pose = torch.cat((p + origins, q), -1)
         self.robot.write_root_link_pose_to_sim(pose, env_ids=env_ids)
         self.robot.write_root_link_velocity_to_sim(torch.cat((v, w), -1), env_ids=env_ids)
 
@@ -805,7 +810,8 @@ class TrackingSim:
         o, o_state = self._obs, self._obs_state
         self._obs = None
         f = self.f.clone()
-        if self.spec.kinematic_root:
+        human_wrist = self.motion.human_commands is not None
+        if self.spec.kinematic_root and not human_wrist:
             self._write_reference_root(f)
         S = self.state()
         object_s = self.object_state() if self.dynamic_object else None
@@ -813,17 +819,27 @@ class TrackingSim:
         xi = self.xi.clone()
         a_prev = self.a_prev.clone()
         ep_step = self.ep_step.clone()
+        if human_wrist:
+            start_p, start_R = S[:2]
+            target_p, target_R = self.motion.command_root(f)
+            start_quat, target_quat = mat_to_quat(start_R), mat_to_quat(target_R)
+            wrist_v = (target_p - start_p) / CONTROL_DT
+            wrist_w = so3_log(mm3(target_R, start_R.transpose(-1, -2))) / CONTROL_DT
+            # Anchor the interval at the actual wrist state, then use only the
+            # command already available when the Actor chose this action.
+            self._write_wrist(start_p, start_quat, wrist_v, wrist_w)
         if self.action_mode == "dex_residual":
             raw = dex_raw_residual(a, self.residual_scale, self.residual_clip)
             residual = self.residual_ema * raw + (1.0 - self.residual_ema) * self.residual_prev
-            target = self.motion.q[f] + residual
+            q_ref = self.motion.command_joints(f)
+            target = q_ref + residual
             act = raw
             if os.environ.get("BLINKMIMIC_DEBUG_ACTION") == "1" and not self._dbg_action:
                 self._dbg_action = True
                 rate = float(((raw - a_prev) ** 2).sum(-1).mean())
-                print(f"[action] q_ref[0,:4]={self.motion.q[f][0, :4].tolist()} raw={raw[0, :4].tolist()} "
+                print(f"[action] q_ref[0,:4]={q_ref[0, :4].tolist()} raw={raw[0, :4].tolist()} "
                       f"residual={residual[0, :4].tolist()} target={target[0, :4].tolist()} "
-                      f"|target-q_ref-residual|={float((target - self.motion.q[f] - residual).abs().max()):.2e} "
+                      f"|target-q_ref-residual|={float((target - q_ref - residual).abs().max()):.2e} "
                       f"action_rate(raw)={rate:.3e}", flush=True)
         else:
             target = self.default_q + xi[:, 1 : 1 + self.J] + self.alpha * a
@@ -838,7 +854,12 @@ class TrackingSim:
             if self.spec.kinematic_root:
                 substep = _ + 1
                 fraction = torch.full((self.N,), substep / DECIMATION, dtype=torch.float32, device=self.device)
-                self._write_reference_root(f, next_frames=f1, fraction=fraction)
+                if human_wrist:
+                    p = torch.lerp(start_p, target_p, fraction.unsqueeze(-1))
+                    q = quat_slerp(start_quat, target_quat, fraction)
+                    self._write_wrist(p, q, wrist_v, wrist_w)
+                else:
+                    self._write_reference_root(f, next_frames=f1, fraction=fraction)
             if self.pipe.stateful:
                 gyro, accel = self._imu_site() if self.spec.sensing.imu is not None else (None, None)
                 self._obs_state = self.pipe.filter_update(self._obs_state, self.robot.data.joint_vel, gyro, accel, self.xi,

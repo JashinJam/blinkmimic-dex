@@ -164,10 +164,11 @@ class MDP:
         Rt = R.transpose(-1, -2)
         dq0 = xi[..., 1 : 1 + q.shape[-1]]
         g_b = -R[..., 2, :]  # R^T (0,0,-1)
-        rel = mat_to_6d(mm3(Rt, self.motion.root_R[f]))
+        command_p, command_R = self.motion.command_root(f)
+        rel = mat_to_6d(mm3(Rt, command_R))
         parts = (q - self.default_q - dq0, qd, mv3(Rt, w), g_b, a_prev, rel)
         if self.include_root_position_error:
-            parts += (mv3(yaw_mat(R).transpose(-1, -2), self.motion.root_p[f] - p),)
+            parts += (mv3(yaw_mat(R).transpose(-1, -2), command_p - p),)
         return torch.cat(parts, -1)
 
     def add_noise(self, o: torch.Tensor) -> torch.Tensor:

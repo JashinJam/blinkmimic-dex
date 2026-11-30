@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import glob
+import hashlib
 import os
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable
 
 import numpy as np
@@ -18,6 +21,19 @@ BIN_FRAMES = 50  # 1 s bins for return-based reset sampling
 
 
 GOAL_Q_OFFSET = 15  # index of the joint positions q(f+1) in the goal vector (first future frame: dp 3, rot 6, v 3, w 3, then q)
+
+
+@dataclass
+class HumanCommands:
+    """Human-only command samples at the simulator control rate."""
+
+    p: torch.Tensor
+    R: torch.Tensor
+    q: torch.Tensor
+    v_local: torch.Tensor
+    w_local: torch.Tensor
+    qd: torch.Tensor
+    sha256: dict[str, str]
 
 
 class MotionLib:
@@ -90,6 +106,7 @@ class MotionLib:
         self.q, self.qd = cat(jq), cat(jqd)
         self.goal_root_v, self.goal_root_w, self.goal_qd = cat(goal_v), cat(goal_w), cat(goal_qd)
         self.causal_goal = bool(causal_goal)
+        self.human_commands: HumanCommands | None = None
         if object_mode:
             self.object_p = cat(object_ps)
             self.object_R = quat_to_mat(cat(object_qs))
@@ -158,6 +175,45 @@ class MotionLib:
         """Select whether policy goals use only the current frame and backward differences."""
         self.causal_goal = bool(enabled)
 
+    def load_human_commands(self, directory: str | Path) -> None:
+        """Bind command-only 60 Hz capture/50 Hz control caches to the existing clip clock."""
+        clips, digests = [], {}
+        for name, n in zip(self.names, self.clip_len.tolist()):
+            path = Path(directory) / f"{name}.npz"
+            with np.load(path, allow_pickle=False) as data:
+                tick = np.arange(n, dtype=np.int64)
+                if (int(data["command_rate_hz"]) != round(1 / CONTROL_DT)
+                        or not np.array_equal(data["control_tick"], tick)
+                        or not np.array_equal(data["human_source_frame"], tick * 6 // 5)):
+                    raise ValueError(f"{path}: incompatible or noncausal command clock")
+                keys = ("command_root_pos", "command_root_quat_wxyz", "command_q_geo")
+                arrays = [np.asarray(data[key], dtype=np.float32) for key in keys]
+            if [a.shape for a in arrays] != [(n, 3), (n, 4), (n, self.q.shape[-1])]:
+                raise ValueError(f"{path}: incompatible command dimensions")
+            if not all(np.isfinite(a).all() for a in arrays):
+                raise ValueError(f"{path}: nonfinite human command")
+            p, quat, q = (torch.from_numpy(a) for a in arrays)
+            if not torch.allclose(quat.norm(dim=-1), torch.ones(n), atol=1e-5, rtol=0):
+                raise ValueError(f"{path}: command wrist quaternion is not unit length")
+            R = quat_to_mat(quat)
+            v = _backward_gradient(p, CONTROL_DT)
+            w = torch.zeros_like(p)
+            w[1:] = so3_log(R[1:] @ R[:-1].transpose(-1, -2)) / CONTROL_DT
+            Rt = R.transpose(-1, -2)
+            clips.append((p, R, q, mv3(Rt, v), mv3(Rt, w), _backward_gradient(q, CONTROL_DT)))
+            digests[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+        values = [torch.cat(field).to(self.device) for field in zip(*clips)]
+        self.human_commands = HumanCommands(*values, digests)
+
+    def command_root(self, f: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        commands = self.human_commands
+        if commands is None:
+            return self.root_p[f], self.root_R[f]
+        return commands.p[f], commands.R[f]
+
+    def command_joints(self, f: torch.Tensor) -> torch.Tensor:
+        return (self.q if self.human_commands is None else self.human_commands.q)[f]
+
     def set_ref_contact(self, feet: list[int], margin: float = 0.015, vmax: float = 0.5, q: float = 0.05) -> None:
         """Speed-branch reference foot contact (num_frames, len(feet)): height below the clip's own floor (the
         q-quantile of that foot's height in the clip) + margin, and horizontal speed below vmax. A fixed 4.5 cm
@@ -186,17 +242,24 @@ class MotionLib:
         the current frame K times and uses backward differences, so the policy receives no future reference
         frame or derivative computed from one.
         """
-        if self.causal_goal:
+        commands = self.human_commands
+        if commands is not None:
+            position, orientation, joints = commands.p, commands.R, commands.q
+            fut = f.unsqueeze(-1).expand(-1, K)
+            goal_v_local, goal_w_local, goal_qd = commands.v_local, commands.w_local, commands.qd
+        elif self.causal_goal:
+            position, orientation, joints = self.root_p, self.root_R, self.q
             fut = f.unsqueeze(-1).expand(-1, K)
             goal_v_local, goal_w_local, goal_qd = self.goal_root_v_local, self.goal_root_w_local, self.goal_qd
         else:
+            position, orientation, joints = self.root_p, self.root_R, self.q
             fut = self.future_frames(f, K)
             goal_v_local, goal_w_local, goal_qd = self.root_v_local, self.root_w_local, self.qd
-        H = yaw_mat(self.root_R[f])  # (B,3,3)
+        H = yaw_mat(orientation[f])  # (B,3,3)
         Ht = H.transpose(-1, -2).unsqueeze(1)
-        dp = mv3(Ht, self.root_p[fut] - self.root_p[f].unsqueeze(1))
-        rot = mat_to_6d(mm3(Ht, self.root_R[fut]))
-        feats = torch.cat((dp, rot, goal_v_local[fut], goal_w_local[fut], self.q[fut], goal_qd[fut] * 0.1), -1)
+        dp = mv3(Ht, position[fut] - position[f].unsqueeze(1))
+        rot = mat_to_6d(mm3(Ht, orientation[fut]))
+        feats = torch.cat((dp, rot, goal_v_local[fut], goal_w_local[fut], joints[fut], goal_qd[fut] * 0.1), -1)
         return feats.reshape(f.shape[0], -1)
 
     def ref_state(self, f: torch.Tensor):

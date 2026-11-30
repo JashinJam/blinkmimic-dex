@@ -27,6 +27,8 @@ parser.add_argument("--watch", action="store_true")
 parser.add_argument("--ckpt", type=str, default=None, help="evaluate one checkpoint")
 parser.add_argument("--record", type=str, default=None, help="save trajectories (npz) for rendering")
 parser.add_argument("--motion_dir", type=str, default=None, help="defaults to the robot's motion directory")
+parser.add_argument("--human_command_dir", type=str, default=None,
+                    help="separate prerecorded causal human wrist and finger commands, aligned to the motion clips")
 parser.add_argument("--object_mjcf", type=str, default=None, help="optional reference or dynamic object MJCF")
 parser.add_argument("--object_mjcf_dir", type=str, default=None,
                     help="directory containing <object_id>/.isaac_usd/blinkmimic_{dynamic,reference}.xml")
@@ -118,6 +120,8 @@ if args.dr_from:
     print("pd_gain_scale on this robot:", robot.dr.pd_gain_scale)
 kin = Kinematics(robot, dev)
 motion = MotionLib.from_dir(args.motion_dir or robot.motion_dir, robot, kin, dev)
+if args.human_command_dir:
+    motion.load_human_commands(args.human_command_dir)
 object_mjcfs = resolve_object_mjcfs(args.object_mjcf_dir, motion.clip_object_ids, args.dynamic_object)
 context_mjcfs = resolve_context_mjcfs(args.context_manifest, motion.names)
 object_count = len(object_mjcfs) if object_mjcfs is not None else int(args.object_mjcf is not None)
@@ -132,6 +136,15 @@ clip_of = torch.arange(N, device=dev) % C
 @torch.no_grad()
 def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
     a_ = ck["args"]
+    commands = motion.human_commands
+    if a_.get("human_command_sha256") and commands is None:
+        raise ValueError("this checkpoint requires --human_command_dir")
+    if commands is not None:
+        if a_.get("pi_object_error") or (a_.get("pi_object_state") and a_.get("tactile_gru")):
+            raise ValueError("human-command Actor accepts object truth or touch independently, without teacher-relative object error")
+        recorded = a_.get("human_command_sha256", {})
+        if any(recorded[name] != digest for name, digest in commands.sha256.items() if name in recorded):
+            raise ValueError("shared command cache differs from the one used by this checkpoint")
     motion.set_causal_goal(a_.get("causal_goal", False))
     K, Hh = a_["goal_frames"], a_["hist"]
     tactile = bool(a_.get("tactile_gru", False))
@@ -328,6 +341,8 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
         "per_clip_mt_obj_rate": {motion.names[i]: round(obj_c[i].item(), 3) for i in range(C)},
         "per_clip_metrics": clip_metrics,
     }
+    if commands is not None:
+        res["human_command_sha256"] = commands.sha256
     if dynamic_object_eval:
         res["object_pos_threshold_m"] = OBJECT_POS_SUCCESS_M
         res["object_rot_threshold_deg"] = OBJECT_ROT_SUCCESS_DEG
