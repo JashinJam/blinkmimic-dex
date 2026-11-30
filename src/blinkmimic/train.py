@@ -177,6 +177,8 @@ parser.add_argument("--object_pose_mix", type=float, default=0.0,
                     help="move this share of the BlinkMimic tracking reward budget to object pose")
 parser.add_argument("--object_pose_pos_std", type=float, default=0.03)
 parser.add_argument("--object_pose_rot_std", type=float, default=0.5235987755982988)
+parser.add_argument("--object_pose_harmonic", action="store_true",
+                    help="Use the harmonic mean of the two scores in object_pose_mix")
 parser.add_argument("--wuji_reward_scale", type=float, default=5.0,
                     help="numerical scale for reward_profile=wuji_v1, relative to the released per-step reward")
 parser.add_argument("--wuji_action_smooth_weight", type=float, default=-0.05,
@@ -214,6 +216,8 @@ if not 0.0 <= args.object_pose_mix < 1.0:
 if args.object_pose_mix and (args.reward_profile != "blinkmimic" or args.object_pose_reward
                              or not args.dynamic_object or not args.wm_object_state):
     raise ValueError("--object_pose_mix requires BlinkMimic with dynamic object state and no additive pose reward")
+if args.object_pose_harmonic and not args.object_pose_mix:
+    raise ValueError("--object_pose_harmonic requires --object_pose_mix")
 if args.reward_profile == "wuji_v1" and args.dynamic_object and not args.wm_object_state:
     raise ValueError("--reward_profile wuji_v1 with dynamic objects requires --wm_object_state")
 if args.reward_profile == "wuji_v1" and args.wuji_reward_scale <= 0:
@@ -288,6 +292,7 @@ reward_cfg = RewardCfg(profile=args.reward_profile, w_object_rel=args.object_rel
                        object_rel_std=args.object_rel_std * args.wuji_reward_std_mult,
                        w_object_pose=args.object_pose_reward,
                        object_pose_mix=args.object_pose_mix,
+                       object_pose_harmonic=args.object_pose_harmonic,
                        object_pose_pos_std=args.object_pose_pos_std * args.wuji_reward_std_mult,
                        object_pose_rot_std=args.object_pose_rot_std * args.wuji_reward_std_mult,
                        wuji_object_pos_std=0.03 * args.wuji_reward_std_mult,

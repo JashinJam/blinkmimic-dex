@@ -54,6 +54,7 @@ class RewardCfg:
     w_object_pose: float = 0.0
     object_pose_pos_std: float = 0.03
     object_pose_rot_std: float = 0.5235987755982988  # 30 degrees in radians
+    object_pose_harmonic: bool = False
     soft_limit_factor: float = 0.9
     term_height: float = 0.25
     term_tilt: float = 0.8
@@ -265,10 +266,14 @@ class MDP:
                 cur_obj_p, cur_obj_R = m.object_p[f], m.object_R[f]
             e_pose_p = ((cur_obj_p - m.object_p[f]) ** 2).sum(-1)
             e_pose_R = rot_angle_sq(cur_obj_R, m.object_R[f])
-            r_object_pose = 0.5 * (
-                torch.exp(-e_pose_p / c.object_pose_pos_std**2)
-                + torch.exp(-e_pose_R / c.object_pose_rot_std**2)
-            )
+            pos_cost = e_pose_p / c.object_pose_pos_std**2
+            rot_cost = e_pose_R / c.object_pose_rot_std**2
+            if c.object_pose_harmonic:
+                # Harmonic mean of exp(-cost) without dividing by a sum of tiny scores.
+                worst_cost = torch.maximum(pos_cost, rot_cost)
+                r_object_pose = 2.0 * torch.exp(-worst_cost) * torch.sigmoid((pos_cost - rot_cost).abs())
+            else:
+                r_object_pose = 0.5 * (torch.exp(-pos_cost) + torch.exp(-rot_cost))
             r = r + w_object_pose * r_object_pose * CONTROL_DT
         if c.w_object_rel:
             if c.profile == "wuji_v1":
