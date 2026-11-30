@@ -117,6 +117,7 @@ class MotionLib:
         self.q, self.qd = cat(jq), cat(jqd)
         self.goal_root_v, self.goal_root_w, self.goal_qd = cat(goal_v), cat(goal_w), cat(goal_qd)
         self.causal_goal = bool(causal_goal)
+        self.object_rotation_goal = False
         self.human_commands: HumanCommands | None = None
         if object_mode:
             self.object_p = cat(object_ps)
@@ -186,6 +187,12 @@ class MotionLib:
         """Select whether policy goals use only the current frame and backward differences."""
         self.causal_goal = bool(enabled)
 
+    def set_object_rotation_goal(self, enabled: bool) -> None:
+        """Enable the current offline object-orientation command in reference wrist axes."""
+        if enabled and (not self.causal_goal or self.human_commands is not None or self.object_R is None):
+            raise ValueError("object rotation goals require a causal offline object reference")
+        self.object_rotation_goal = bool(enabled)
+
     def load_human_commands(self, directory: str | Path) -> None:
         """Bind command-only 60 Hz capture/50 Hz control caches to the existing clip clock."""
         clips, digests = [], {}
@@ -242,7 +249,7 @@ class MotionLib:
         self.ref_contact = ((z < floor + margin) & (vh < vmax)).float()
 
     def goal_dim(self, K: int) -> int:
-        return K * (3 + 6 + 3 + 3 + 2 * self.q.shape[-1])
+        return K * (3 + 6 + 3 + 3 + 2 * self.q.shape[-1]) + 6 * self.object_rotation_goal
 
     def future_frames(self, f: torch.Tensor, K: int) -> torch.Tensor:
         """Frames f+1..f+K clamped to the clip's last frame, shape (B, K)."""
@@ -287,7 +294,11 @@ class MotionLib:
         dp = mv3(Ht, position[fut] - position[f].unsqueeze(1))
         rot = mat_to_6d(mm3(Ht, orientation[fut]))
         feats = torch.cat((dp, rot, goal_v_local[fut], goal_w_local[fut], joints[fut], goal_qd[fut] * 0.1), -1)
-        return feats.reshape(f.shape[0], -1)
+        hand_goal = feats.reshape(f.shape[0], -1)
+        if not self.object_rotation_goal:
+            return hand_goal
+        object_in_wrist = mm3(self.root_R[f].transpose(-1, -2), self.object_R[f])
+        return torch.cat((hand_goal, mat_to_6d(object_in_wrist)), -1)
 
     def ref_state(self, f: torch.Tensor):
         return self.root_p[f], self.root_R[f], self.root_v[f], self.root_w[f], self.q[f], self.qd[f]

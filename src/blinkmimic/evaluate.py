@@ -150,6 +150,10 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
         if any(recorded[name] != digest for name, digest in commands.sha256.items() if name in recorded):
             raise ValueError("shared command cache differs from the one used by this checkpoint")
     motion.set_causal_goal(a_.get("causal_goal", False))
+    rotation_goal = bool(a_.get("pi_object_rotation_goal", False))
+    if rotation_goal and not args.dynamic_object:
+        raise ValueError("an object rotation goal requires free-object evaluation")
+    motion.set_object_rotation_goal(rotation_goal)
     K, Hh = a_["goal_frames"], a_["hist"]
     tactile = bool(a_.get("tactile_gru", False))
     privileged_object = bool(a_.get("pi_object_state", False))
