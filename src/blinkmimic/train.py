@@ -134,6 +134,10 @@ parser.add_argument("--ckpt_every", type=int, default=2000)
 parser.add_argument("--ckpt_light", action="store_true", help="periodic checkpoints hold only the deployed policy (what the evaluators read), are written by a background thread, and last.pt is written only at the end (checkpoint I/O off the training clock)")
 parser.add_argument("--ckpt_minutes", type=float, default=3.0, help="also checkpoint every n minutes of training wall-clock")
 parser.add_argument("--max_hours", type=float, default=None, help="stop after this much training wall-clock")
+parser.add_argument("--stop_file", type=str, default=None,
+                    help="atomically save and stop at the next iteration boundary when this file exists")
+parser.add_argument("--no_value_bootstrap", action="store_true",
+                    help="train on finite-window imagined rewards without learned value bootstrapping")
 parser.add_argument("--log_every", type=int, default=50)
 parser.add_argument("--motion_dir", type=str, default=None, help="defaults to the robot's motion directory")
 parser.add_argument("--object_mjcf", type=str, default=None,
@@ -455,12 +459,12 @@ def _reward_term(S, O, f, a, a_prev):
     return mdp.reward(S, f, a, a_prev, w_contact=args.contact_reward, object_state=O), mdp.soft_termination(S, f)
 
 
-def _gae_targets(V, rews, dones):
+def _gae_targets(V, rews, dones, lam):
     """GAE(lambda) returns over the imagined transitions; V is (H+1, B), bootstrapped from V[-1]."""
     R = V[-1]
     targets = []
     for t in range(HZ - 1, -1, -1):
-        R = rews[t] + args.gamma * (1 - dones[t]) * ((1 - args.lam) * V[t + 1] + args.lam * R)
+        R = rews[t] + args.gamma * (1 - dones[t]) * ((1 - lam) * V[t + 1] + lam * R)
         targets.append(R)
     return torch.stack(targets[::-1])
 
@@ -638,7 +642,9 @@ def policy_update():
     f_all = flat(Fs)
     r, d = reward_term(S_all, O_all, f_all, flat(As), flat(Aps))
     r, d = r.view(HZ, B), d.view(HZ, B)
-    v_boot = critic((critic_input_c if args.compile_more else _critic_input)(S, O, f, xi_n, g))
+    v_boot = None
+    if not args.no_value_bootstrap:
+        v_boot = critic((critic_input_c if args.compile_more else _critic_input)(S, O, f, xi_n, g))
     # --cuda_graph: survival products as a loop (cumprod's backward reads the host)
     J, c_t, c = actor_objective(r, d, v_boot, args.gamma, loop_cumprod=GRAPH)
     r_sum = (c_t * r).detach().sum(0)
@@ -688,7 +694,13 @@ def policy_update():
         X = critic_input_c(S_c, O_c, f_c, xi_c, g_c).view(HZ + 1, B, -1)
     critic.norm.update(X)
     with torch.no_grad():
-        targets = (gae_targets_c if args.fused_adam else _gae_targets)(critic(X), rews, dones)  # (H, B)
+        target_fn = gae_targets_c if args.fused_adam else _gae_targets
+        if args.no_value_bootstrap:
+            # A zero tail and lambda=1 give the discounted finite-window return.
+            tail_values = torch.zeros_like(X[..., 0])
+            targets = target_fn(tail_values, rews, dones, 1.0)
+        else:
+            targets = target_fn(critic(X), rews, dones, args.lam)
     Xf, Yf = X[:-1].reshape(-1, X.shape[-1]), targets.reshape(-1)
     n = Xf.shape[0]
     mb = n // args.critic_minibatches
@@ -1202,10 +1214,11 @@ for it in range(start_it, args.iterations):
         agg = {k: [] for k in agg}
     wall = time.time() - t_start
     out_of_time = args.max_hours is not None and wall >= args.max_hours * 3600
+    stop_requested = args.stop_file is not None and os.path.isfile(args.stop_file)
     timed = args.ckpt_minutes > 0 and wall >= next_ckpt_s
     if timed:
         next_ckpt_s += args.ckpt_minutes * 60
-    final_ck = it + 1 == args.iterations or out_of_time
+    final_ck = it + 1 == args.iterations or out_of_time or stop_requested
     if args.ckpt_light and not final_ck and ((it + 1) % args.ckpt_every == 0 or timed):
         sd = pi_avg.module.state_dict() if pi_avg is not None else pi.state_dict()
         small = {"pi": {k: v.detach().to("cpu", copy=True) for k, v in sd.items()}, "iteration": it + 1,
@@ -1214,7 +1227,7 @@ for it in range(start_it, args.iterations):
         path = os.path.join(args.log_dir, f"ckpt_{it + 1:06d}.pt")
         ckpt_wait()
         CKPT_PENDING.append(CKPT_POOL.submit(_save_atomic, small, path))
-    elif (it + 1) % args.ckpt_every == 0 or it + 1 == args.iterations or timed or out_of_time:
+    elif (it + 1) % args.ckpt_every == 0 or timed or final_ck:
         ck = {"wm": wm.state_dict(), "pi": pi_avg.module.state_dict() if pi_avg is not None else pi.state_dict(), "pi_live": pi.state_dict(), "critic": critic.state_dict(), "opt_wm": opt_wm.state_dict(),
               "opt_pi": opt_pi.state_dict(), "opt_v": opt_v.state_dict(), "iteration": it + 1,
               "wall_time": time.time() - t_start, "sim_steps": sim_steps, "args": vars(args),
@@ -1231,6 +1244,9 @@ for it in range(start_it, args.iterations):
         path = os.path.join(args.log_dir, f"ckpt_{it + 1:06d}.pt")
         torch.save(small, path + ".tmp")
         os.replace(path + ".tmp", path)
+    if stop_requested:
+        print(f"stop requested by {args.stop_file} at it {it + 1}", flush=True)
+        break
     if out_of_time:
         print(f"time budget of {args.max_hours} h reached at it {it + 1}", flush=True)
         break
