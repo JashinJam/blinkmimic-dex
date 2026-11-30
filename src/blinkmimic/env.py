@@ -267,6 +267,7 @@ class TrackingSim:
             self.objects = []
         self.object = self.objects[0] if len(self.objects) == 1 else None
         self.dynamic_object = bool(dynamic_object)
+        self.object_assist = None
         self.allow_nonfinite_reset = bool(allow_nonfinite_reset)
         self.task_object_fail_m = task_object_fail_m
         self.task_object_fail_grace_steps = int(task_object_fail_grace_steps)
@@ -870,6 +871,8 @@ class TrackingSim:
         f1 = torch.minimum(f + 1, clip_end)
         for _ in range(DECIMATION):
             self.scene.write_data_to_sim()
+            if self.object_assist is not None:
+                self.object_assist.apply(f, f1, _ / DECIMATION)
             self.sim.step()
             self.scene.update(PHYSICS_DT)
             if self.spec.kinematic_root:
