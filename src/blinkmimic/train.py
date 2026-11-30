@@ -146,6 +146,8 @@ parser.add_argument("--object_mjcf", type=str, default=None,
                     help="reference or dynamic object MJCF (requires object metadata in NPZ motions)")
 parser.add_argument("--object_mjcf_dir", type=str, default=None,
                     help="directory containing <object_id>/.isaac_usd/blinkmimic_{dynamic,reference}.xml")
+parser.add_argument("--context_manifest", type=str, default=None,
+                    help="CSV with clip and context_xml; fixture paths are relative to the working directory")
 parser.add_argument("--dynamic_object", action="store_true",
                     help="use a free-root collidable object and leave it to physics after reset")
 parser.add_argument("--object_ref_velocity", action="store_true",
@@ -195,6 +197,8 @@ if args.object_mjcf and args.object_mjcf_dir:
     raise ValueError("pass either --object_mjcf or --object_mjcf_dir, not both")
 if args.dynamic_object and not (args.object_mjcf or args.object_mjcf_dir):
     raise ValueError("--dynamic_object requires --object_mjcf or --object_mjcf_dir")
+if args.context_manifest and not args.dynamic_object:
+    raise ValueError("--context_manifest requires --dynamic_object")
 if args.task_object_fail_m is not None and (not args.dynamic_object or args.task_object_fail_m <= 0):
     raise ValueError("--task_object_fail_m requires --dynamic_object and a positive threshold")
 if args.task_object_fail_grace_steps < 0:
@@ -248,7 +252,9 @@ import torch.nn as nn
 
 from blinkmimic.buffer import ReplayBuffer
 from blinkmimic.dr import XiLayout
-from blinkmimic.env import PHYSICS_DT, TACTILE_DIM, TrackingSim, dex_raw_residual, make_sim, resolve_object_mjcfs
+from blinkmimic.env import (
+    PHYSICS_DT, TACTILE_DIM, TrackingSim, dex_raw_residual, make_sim, resolve_context_mjcfs, resolve_object_mjcfs,
+)
 from blinkmimic.kinematics import Kinematics
 from blinkmimic.mdp import MDP, RewardCfg, flashdex_object_error_features, flashdex_object_features, inv_dim, unflatten_state
 from blinkmimic.motion import CONTROL_DT, MotionLib
@@ -274,6 +280,7 @@ J = robot.num_joints
 kin = Kinematics(robot, dev)
 motion = MotionLib.from_dir(args.motion_dir or robot.motion_dir, robot, kin, dev, causal_goal=args.causal_goal)
 object_mjcfs = resolve_object_mjcfs(args.object_mjcf_dir, motion.clip_object_ids, args.dynamic_object)
+context_mjcfs = resolve_context_mjcfs(args.context_manifest, motion.names)
 object_enabled = args.object_mjcf is not None or object_mjcfs is not None
 layout = XiLayout(robot, dev)
 normalize_xi = layout.normalize
@@ -725,6 +732,7 @@ def policy_update():
 
 # ------------------------------------------------------------------------------------------------
 object_count = len(object_mjcfs) if object_mjcfs is not None else int(args.object_mjcf is not None)
+object_count += len(set(context_mjcfs.values()))
 sim_cfg = make_sim(robot, object_count=object_count)
 if args.compile_more:
     # the simulator wrapper calls these once per control step in eager mode otherwise (FK + rotations: thousands of kernels)
@@ -741,7 +749,7 @@ env = TrackingSim(sim_cfg, args.num_envs, robot, motion, mdp, dev, gamma=args.ga
                   action_mode=args.action_mode,
                   residual_scale=args.action_residual_scale,
                   residual_clip=args.action_residual_clip,
-                  residual_ema=args.action_residual_ema)
+                  residual_ema=args.action_residual_ema, context_mjcfs=context_mjcfs)
 if args.action_mode == "dex_residual":
     print(f"action_mode=dex_residual | scale={args.action_residual_scale} clip={args.action_residual_clip} rad "
           f"ema={args.action_residual_ema} | target = q_ref + residual", flush=True)
@@ -928,7 +936,7 @@ if EPROBE:
                        object_mjcf=args.object_mjcf, dynamic_object=args.dynamic_object, object_mjcfs=object_mjcfs,
                        task_object_fail_m=args.task_object_fail_m,
                        task_object_fail_grace_steps=args.task_object_fail_grace_steps,
-                       object_ref_velocity=args.object_ref_velocity)
+                       object_ref_velocity=args.object_ref_velocity, context_mjcfs=context_mjcfs)
     EP_FAIL = torch.zeros(motion.num_bins, device=dev)  # decayed counts of first failures per bin
     # bin b -> the next bin of the same clip (or itself at the clip end): walking it --eprobe_win times spreads a failure
     # weight back over the window before it

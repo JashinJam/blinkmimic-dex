@@ -8,6 +8,7 @@ reference-motion states drawn by return-based bin sampling (SuperMimic paper App
 
 from __future__ import annotations
 
+import csv
 import os
 
 import torch
@@ -92,6 +93,32 @@ def resolve_object_mjcfs(object_mjcf_dir: str | None, clip_object_ids: list[str 
     missing = [path for path in out.values() if not Path(path).is_file()]
     if missing:
         raise FileNotFoundError(f"missing object MJCF files: {missing}")
+    return out
+
+
+def resolve_context_mjcfs(manifest: str | None, clip_names: list[str]) -> dict[str, str]:
+    """Resolve each loaded clip's optional fixed MJCF fixture from a CSV manifest."""
+    if manifest is None:
+        return {}
+    with Path(manifest).open(newline="") as stream:
+        reader = csv.DictReader(stream)
+        if not {"clip", "context_xml"}.issubset(reader.fieldnames or ()):
+            raise ValueError("--context_manifest requires clip and context_xml columns")
+        rows = {}
+        for row in reader:
+            name, path = row["clip"], row["context_xml"]
+            if name in rows:
+                raise ValueError(f"--context_manifest repeats clip {name}")
+            rows[name] = path
+    out = {}
+    for name in clip_names:
+        if name not in rows:
+            raise ValueError(f"--context_manifest has no entry for clip {name}")
+        if rows[name]:
+            path = Path(rows[name]).resolve()
+            if not path.is_file():
+                raise FileNotFoundError(f"missing fixed context for {name}: {path}")
+            out[name] = str(path)
     return out
 
 
@@ -181,14 +208,49 @@ class TrackingSim:
                  object_mjcfs: dict[str, str] | None = None, allow_nonfinite_reset: bool = False,
                  task_object_fail_m: float | None = None, task_object_fail_grace_steps: int = 15,
                  object_ref_velocity: bool = False, action_mode: str = "legacy",
-                 residual_scale: float = 0.5, residual_clip: float = 0.6, residual_ema: float = 0.5):  # fmt: skip
+                 residual_scale: float = 0.5, residual_clip: float = 0.6, residual_ema: float = 0.5,
+                 context_mjcfs: dict[str, str] | None = None):  # fmt: skip
         """``randomize`` (default: not eval_mode) switches domain randomization, observation noise and
         delay, and pushes; ``eval_mode`` switches evaluation bookkeeping (no auto-reset, episode starts
         exactly on the reference)."""
         self.device = device
-        self.scene = Scene(make_scene_cfg(robot, num_envs, object_mjcf, dynamic_object, object_mjcfs), device=device)
+        scene_cfg = make_scene_cfg(robot, num_envs, object_mjcf, dynamic_object, object_mjcfs)
+        context_mjcfs = context_mjcfs or {}
+        fixture_paths = tuple(dict.fromkeys(context_mjcfs.values()))
+        self._context_body_ids = None
+        if fixture_paths:
+            if not dynamic_object:
+                raise ValueError("fixed clip contexts require --dynamic_object")
+            if not context_mjcfs.keys() <= set(motion.names):
+                raise ValueError("fixed contexts include clips absent from the loaded motion library")
+
+            def attach_fixtures(scene_spec):
+                for i, path in enumerate(fixture_paths):
+                    fixture = mujoco.MjSpec.from_file(path)
+                    scene_spec.attach(fixture, prefix=f"fixed_context_{i}/", frame=scene_spec.worldbody.add_frame())
+
+            scene_cfg.spec_fn = attach_fixtures
+        self.scene = Scene(scene_cfg, device=device)
         self.sim = Simulation(num_envs=num_envs, cfg=sim_cfg, model=self.scene.compile(), device=device)
         self.scene.initialize(mj_model=self.sim.mj_model, model=self.sim.model, data=self.sim.data)
+        if fixture_paths:
+            model = self.sim.mj_model
+            bodies = [model.body(f"fixed_context_{i}/context").id for i in range(len(fixture_paths))]
+            if any(model.body_parentid[b] != 0 for b in bodies):
+                raise ValueError("a fixed context MJCF must contain a world-root static body named context")
+            attached = [b for b in range(model.nbody) if model.body(b).name.startswith("fixed_context_")]
+            if any(model.body_jntnum[b] or model.body_mocapid[b] >= 0 for b in attached):
+                raise ValueError("fixed context MJCFs may not contain joints or mocap bodies")
+            self._context_body_ids = torch.tensor(bodies, dtype=torch.long, device=device)
+            slots = {path: i for i, path in enumerate(fixture_paths)}
+            self._context_slots_by_clip = torch.tensor(
+                [slots.get(context_mjcfs.get(name), -1) for name in motion.names], dtype=torch.long, device=device)
+            self._context_slots = torch.arange(len(bodies), device=device)
+            self._context_live_pos = torch.as_tensor(model.body_pos[bodies], dtype=torch.float32, device=device)
+            self._context_parked_pos = torch.zeros_like(self._context_live_pos)
+            self._context_parked_pos[:, 0] = 100.0 + 5.0 * self._context_slots
+            self._context_parked_pos[:, 2] = 100.0
+            self.sim.expand_model_fields(("body_pos",))
         self.robot = self.scene["robot"]
         if object_mjcfs is not None:
             self.object_ids = tuple(object_mjcfs.keys())
@@ -377,6 +439,15 @@ class TrackingSim:
         self.sim.data.qpos[:, self._object_qadr] = torch.where(mask[..., None], self._hidden_object_pose, qpos)
         self.sim.data.qvel[:, self._object_vadr] = torch.where(mask[..., None], torch.zeros_like(qvel), qvel)
 
+    def _write_context_pose(self, frames: torch.Tensor, env_ids: torch.Tensor) -> None:
+        if self._context_body_ids is None:
+            return
+        selected = self._context_slots_by_clip[self.motion.clip_id[frames]]
+        active = selected[:, None] == self._context_slots[None, :]
+        p = torch.where(active[..., None], self._context_live_pos[None], self._context_parked_pos[None])
+        p = p + self.scene.env_origins[env_ids, None, :]
+        self.sim.model.body_pos[env_ids[:, None], self._context_body_ids[None, :]] = p
+
     def _write_reference_root(self, frames: torch.Tensor, env_ids: torch.Tensor | None = None,
                               next_frames: torch.Tensor | None = None, fraction: torch.Tensor | None = None) -> None:
         """Apply the externally commanded wrist pose for the selected worlds.
@@ -563,6 +634,7 @@ class TrackingSim:
         self.robot.write_joint_velocity_to_sim(qd, env_ids=env_ids)
         self.robot.set_joint_position_target(q, env_ids=env_ids)
         self._write_object_pose(frames, env_ids)
+        self._write_context_pose(frames, env_ids)
         self.f[env_ids] = frames
         self.ep_step.index_fill_(0, env_ids, 0)  # index_fill_: no host sync (see _dev_scalar)
         self.a_prev.index_fill_(0, env_ids, 0.0)
@@ -647,6 +719,7 @@ class TrackingSim:
         self.randomizer.reset_masked(self.xi, d)
         ids = d.nonzero(as_tuple=False).squeeze(-1)
         self._write_object_pose(frames[ids], ids)
+        self._write_context_pose(frames[ids], ids)
         self.obs_fresh |= d
 
     def step_tail_masked(self, out: dict) -> dict:
