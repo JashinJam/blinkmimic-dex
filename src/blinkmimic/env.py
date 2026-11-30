@@ -577,8 +577,14 @@ class TrackingSim:
         channel = self._tactile_geom_channel[hand_geom.clamp(0, self._tactile_geom_channel.numel() - 1)]
         pair = (obj0 & (c1 >= 0)) | (obj1 & (c0 >= 0))
         valid = valid & pair & (channel >= 0) & (world >= 0) & (world < self.N)
-        touch.index_put_((world[valid].long(), channel[valid]), torch.ones_like(world[valid], dtype=touch.dtype), accumulate=True)
-        return (touch > 0).float()
+        # Reduce a fixed-size list of candidate pairs. Repeated CUDA boolean
+        # indexing allocates variable-length vectors and can disagree on the
+        # number of entries when reading the simulator contact buffer.
+        env_index = world.long().clamp(0, self.N - 1)
+        region = channel.clamp(0, TACTILE_DIM - 1)
+        flat_index = env_index * TACTILE_DIM + region
+        touch.flatten().scatter_reduce_(0, flat_index, valid.to(touch.dtype), reduce="amax")
+        return touch
 
     # ------------------------------------------------------------------ reset
     def sample_frames(self, n: int, gate: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
