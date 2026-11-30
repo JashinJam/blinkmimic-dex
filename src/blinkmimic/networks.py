@@ -6,7 +6,7 @@ import torch
 import torch.nn as nn
 
 from .mdp import inv_dim, invariant_features
-from .rotations import mm3, mv3, so3_exp, yaw_mat
+from .rotations import mat_to_6d, mm3, mv3, so3_exp, so3_log, yaw_mat
 
 
 def mlp(inp: int, hidden: list[int], out: int, act=nn.ELU, layer_norm: bool = False) -> nn.Sequential:
@@ -82,7 +82,7 @@ class WorldModel(nn.Module):
 
     def __init__(self, num_j: int, xi_dim: int, use_prev_action: bool = False, hidden=(2048, 2048, 2048),
                  contact_modes: bool = False, structured: bool = False, dt: float = 0.02,
-                 object_state_dim: int = 0):  # fmt: skip
+                 object_state_dim: int = 0, object_rotation_geometry: bool = False):  # fmt: skip
         """``contact_modes`` (InstantTrack): the last layer predicts the two feet's next-step ground contact
         and one increment head per contact mode (flight, left, right, double support); the increment is the
         mixture of the heads weighted by the predicted mode probabilities, so each head stays smooth within
@@ -92,6 +92,9 @@ class WorldModel(nn.Module):
         self.use_prev_action = use_prev_action
         self.contact_modes = contact_modes
         self.object_state_dim = int(object_state_dim)
+        self.object_rotation_geometry = object_rotation_geometry
+        if self.object_rotation_geometry and self.object_state_dim != 13:
+            raise ValueError("geometric object rotation requires the 13-dimensional dynamic-object state")
         # ``structured`` = semi-implicit integration (positions follow the predicted velocities,
         # the net predicts velocity increments plus small position corrections)
         self.structured, self.dt = structured, dt
@@ -100,6 +103,11 @@ class WorldModel(nn.Module):
         self.in_dim = inv_dim(num_j) + num_j * (2 if use_prev_action else 1) + xi_dim + self.object_state_dim
         n_out = 4 * self.out_dim + 2 if contact_modes else self.out_dim
         self.net = mlp(self.in_dim, list(hidden), n_out, act=nn.SiLU, layer_norm=True)
+        if self.object_rotation_geometry:
+            self.in_dim += 3
+            # Keep subsequent actor and critic initialization on the baseline RNG stream.
+            with torch.random.fork_rng(devices=[]):
+                self.net[0] = nn.Linear(self.in_dim, self.net[0].out_features)
         nn.init.zeros_(self.net[-1].weight)
         nn.init.zeros_(self.net[-1].bias)
         self.in_norm = RunningNorm(self.in_dim)
@@ -116,8 +124,20 @@ class WorldModel(nn.Module):
         else:
             parts = (invariant_features(S), a, xi_n)
         if self.object_state_dim:
+            if self.object_rotation_geometry:
+                rotation = mat_to_6d(so3_exp(object_state[..., 3:6]))
+                object_state = torch.cat((object_state[..., :3], rotation, object_state[..., 6:]), -1)
             parts += (object_state,)
         return torch.cat(parts, -1)
+
+    def _object_difference(self, source, target):
+        delta = target - source
+        if self.object_rotation_geometry:
+            source_R = so3_exp(source[..., 3:6])
+            target_R = so3_exp(target[..., 3:6])
+            rotation = so3_log(mm3(source_R.transpose(-1, -2), target_R))
+            delta = torch.cat((delta[..., :3], rotation, delta[..., 6:]), -1)
+        return delta
 
     # weight of the new velocity in the position drift: n semi-implicit substeps with a linearly changing
     # velocity give sum_k k/n / n = (n + 1) / (2 n); n = 4 substeps -> 0.625 (measured residual std of the
@@ -147,8 +167,6 @@ class WorldModel(nn.Module):
 
     def increments(self, S, S1, object_state=None, object_state1=None):
         """Frame-local increments from S to S1."""
-        from .rotations import so3_log
-
         p, R, v, w, q, qd = S
         p1, R1, v1, w1, q1, qd1 = S1
         H = yaw_mat(R)
@@ -167,7 +185,7 @@ class WorldModel(nn.Module):
         if self.object_state_dim:
             if object_state is None or object_state1 is None:
                 raise ValueError("object state transition is required by this world model")
-            return torch.cat((robot_inc, object_state1 - object_state), -1)
+            return torch.cat((robot_inc, self._object_difference(object_state, object_state1)), -1)
         return robot_inc
 
     def step(self, S, a, a_prev, xi_n, object_state=None):
@@ -190,6 +208,9 @@ class WorldModel(nn.Module):
         object_d = d[..., self.robot_out_dim :] if self.object_state_dim else None
         S1 = self.integrate(S, robot_d)
         object_state1 = object_state + object_d if self.object_state_dim else None
+        if self.object_rotation_geometry:
+            rotation = so3_log(mm3(so3_exp(object_state[..., 3:6]), so3_exp(object_d[..., 3:6])))
+            object_state1 = torch.cat((object_state1[..., :3], rotation, object_state1[..., 6:]), -1)
         return (S1, object_state1) if self.object_state_dim else S1, logits
 
     def integrate(self, S, d):
@@ -209,8 +230,6 @@ class WorldModel(nn.Module):
 
     def state_error(self, S_hat, S, object_state_hat=None, object_state=None):
         """Frame-local state error components (same layout as ``targets``)."""
-        from .rotations import so3_log
-
         p, R, v, w, q, qd = S
         ph, Rh, vh, wh, qh, qdh = S_hat
         H = yaw_mat(R)
@@ -229,7 +248,7 @@ class WorldModel(nn.Module):
         if self.object_state_dim:
             if object_state_hat is None or object_state is None:
                 raise ValueError("object state error is required by this world model")
-            return torch.cat((robot_error, object_state_hat - object_state), -1)
+            return torch.cat((robot_error, self._object_difference(object_state, object_state_hat)), -1)
         return robot_error
 
 

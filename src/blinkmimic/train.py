@@ -56,6 +56,8 @@ parser.add_argument("--reward_profile", type=str, default="blinkmimic", choices=
 # ---- method changes of this release (defaults = SuperMimic baseline; scripts/train.sh sets the released recipe) ----
 parser.add_argument("--wm_structured", action="store_true",
                     help="semi-implicit world model: velocity increments + position corrections on top of the trapezoidal drift")
+parser.add_argument("--wm_object_rotation_geometry", action="store_true",
+                    help="encode dynamic object orientation continuously and compose relative rotations")
 parser.add_argument("--wm_mirror", type=float, default=0.0,
                     help="share of each world-model batch replaced by its left-right mirror image (physical symmetry; 0 = off)")
 parser.add_argument("--pi_opt", type=str, default="adam", choices=["adam", "muon"],
@@ -218,6 +220,8 @@ if args.reward_term_log and args.collect_graph:
     raise ValueError("--reward_term_log currently requires eager collection")
 if args.wm_object_state and not args.dynamic_object:
     raise ValueError("--wm_object_state requires --dynamic_object")
+if args.wm_object_rotation_geometry and not args.wm_object_state:
+    raise ValueError("--wm_object_rotation_geometry requires --wm_object_state")
 if args.pi_object_state and not args.dynamic_object:
     raise ValueError("--pi_object_state requires --dynamic_object")
 if args.pi_object_state and not args.wm_object_state:
@@ -300,7 +304,8 @@ networks.RunningNorm.no_sync = args.no_sync
 rotations.ELEMENTWISE = args.fused_rot
 
 wm = WorldModel(J, layout.dim, use_prev_action=robot.has_action_delay, hidden=widths(args.wm_hidden),
-                structured=args.wm_structured, dt=CONTROL_DT, object_state_dim=OBJECT_STATE_DIM).to(dev)  # fmt: skip
+                structured=args.wm_structured, dt=CONTROL_DT, object_state_dim=OBJECT_STATE_DIM,
+                object_rotation_geometry=args.wm_object_rotation_geometry).to(dev)  # fmt: skip
 pi = Policy(mdp.obs_dim, GOAL_DIM, J, hist=Hh, enc_hidden=widths(args.enc_hidden), dec_hidden=widths(args.dec_hidden),
             context_dim=args.tactile_z_dim if args.tactile_gru else 0,
             context_input_dim=mdp.obs_dim + TACTILE_OBS_DIM if args.tactile_gru else 0,
@@ -355,6 +360,8 @@ if args.resume:
     # live policy comes from "pi_live" and the average from "pi_avg"
     ck = torch.load(args.resume, map_location=dev, weights_only=False)
     assert "opt_pi" in ck, f"--resume {args.resume}: no optimizer state (use last.pt)"
+    if ck.get("args", {}).get("wm_object_rotation_geometry", False) != args.wm_object_rotation_geometry:
+        raise ValueError("--resume requires the checkpoint's --wm_object_rotation_geometry setting")
     check_pruned(ck.get("args", {}), what=args.resume)
     wm.load_state_dict(ck["wm"]), pi.load_state_dict(ck.get("pi_live", ck["pi"])), critic.load_state_dict(ck["critic"])
     load_opt_states(ck)
