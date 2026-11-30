@@ -254,6 +254,18 @@ class TrackingSim:
             self._context_parked_pos = torch.zeros_like(self._context_live_pos)
             self._context_parked_pos[:, 0] = 100.0 + 5.0 * self._context_slots
             self._context_parked_pos[:, 2] = 100.0
+            root_slots = {body: i for i, body in enumerate(bodies)}
+            geom_ids, geom_slots = [], []
+            for geom, owner in enumerate(model.geom_bodyid):
+                body = int(owner)
+                while body and body not in root_slots:
+                    body = int(model.body_parentid[body])
+                if body in root_slots:
+                    geom_ids.append(geom)
+                    geom_slots.append(root_slots[body])
+            self._context_geom_ids = torch.tensor(geom_ids, dtype=torch.long, device=device)
+            self._context_geom_slots = torch.tensor(geom_slots, dtype=torch.long, device=device)
+            self._context_geom_live_pos = self.sim.data.geom_xpos[0, self._context_geom_ids].clone()
             self.sim.expand_model_fields(("body_pos",))
         self.robot = self.scene["robot"]
         if object_mjcfs is not None:
@@ -458,6 +470,13 @@ class TrackingSim:
         p = torch.where(active[..., None], self._context_live_pos[None], self._context_parked_pos[None])
         p = p + self.scene.env_origins[env_ids, None, :]
         self.sim.model.body_pos[env_ids[:, None], self._context_body_ids[None, :]] = p
+        # MuJoCo-Warp caches the world transforms of fixed geoms in make_data.
+        # Each fixture undergoes only translation, so keep its cached geom positions
+        # synchronized with its body position without changing its geom orientation.
+        offsets = (p - self._context_live_pos)[..., self._context_geom_slots, :]
+        self.sim.data.geom_xpos[env_ids[:, None], self._context_geom_ids[None, :]] = (
+            self._context_geom_live_pos + offsets
+        )
 
     def _write_reference_root(self, frames: torch.Tensor, env_ids: torch.Tensor | None = None,
                               next_frames: torch.Tensor | None = None, fraction: torch.Tensor | None = None) -> None:
