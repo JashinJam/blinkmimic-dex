@@ -29,6 +29,8 @@ parser.add_argument("--record", type=str, default=None, help="save trajectories 
 parser.add_argument("--motion_dir", type=str, default=None, help="defaults to the robot's motion directory")
 parser.add_argument("--human_command_dir", type=str, default=None,
                     help="separate prerecorded causal human wrist and finger commands, aligned to the motion clips")
+parser.add_argument("--human_command_anchor", action="store_true",
+                    help="engage human wrist and finger deltas from the robot's observed pose at reset")
 parser.add_argument("--object_mjcf", type=str, default=None, help="optional reference or dynamic object MJCF")
 parser.add_argument("--object_mjcf_dir", type=str, default=None,
                     help="directory containing <object_id>/.isaac_usd/blinkmimic_{dynamic,reference}.xml")
@@ -139,6 +141,8 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
     commands = motion.human_commands
     if a_.get("human_command_sha256") and commands is None:
         raise ValueError("this checkpoint requires --human_command_dir")
+    if "human_command_anchor" in a_ and bool(a_["human_command_anchor"]) != args.human_command_anchor:
+        raise ValueError("checkpoint and evaluation must use the same human-command anchoring mode")
     if commands is not None:
         if a_.get("pi_object_error") or (a_.get("pi_object_state") and a_.get("tactile_gru")):
             raise ValueError("human-command Actor accepts object truth or touch independently, without teacher-relative object error")
@@ -264,7 +268,7 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
             raw_obj = env.object_state()
             obj = flashdex_object_error_features(S, raw_obj, env.f, motion) if privileged_error else flashdex_object_features(raw_obj)
             object_hist = obj.unsqueeze(1).repeat(1, Hh, 1) if object_hist is None else torch.cat((object_hist[:, 1:], obj.unsqueeze(1)), 1)
-        a = pi(hist, motion.goal(env.f, K), context=context, object_hist=object_hist)
+        a = pi(hist, env.command_goal(K), context=context, object_hist=object_hist)
         alive = ~env.done_eval.clone()
         accumulate_metrics(env.f, alive, steps, S, save=bool(record))
         if record:
@@ -343,6 +347,7 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
     }
     if commands is not None:
         res["human_command_sha256"] = commands.sha256
+        res["human_command_anchor"] = args.human_command_anchor
     if dynamic_object_eval:
         res["object_pos_threshold_m"] = OBJECT_POS_SUCCESS_M
         res["object_rot_threshold_deg"] = OBJECT_ROT_SUCCESS_DEG
@@ -366,7 +371,7 @@ env = TrackingSim(sim_cfg, N, robot, motion, mdp, dev, eval_mode=True, randomize
                   object_ref_velocity=args.object_ref_velocity,
                   action_mode=args.action_mode, residual_scale=args.action_residual_scale,
                   residual_clip=args.action_residual_clip, residual_ema=args.action_residual_ema,
-                  context_mjcfs=context_mjcfs)
+                  context_mjcfs=context_mjcfs, human_command_anchor=args.human_command_anchor)
 if args.ckpt:
     ck = torch.load(args.ckpt, map_location=dev)
     res = evaluate(env, ck, args.record)

@@ -214,7 +214,7 @@ class ObsPipeline:
         return st
 
     # ------------------------------------------------------------------ observation
-    def raw_obs(self, st: dict, S, a_prev, xi, f) -> torch.Tensor:
+    def raw_obs(self, st: dict, S, a_prev, xi, f, command_root=None) -> torch.Tensor:
         """Undelayed, noise-free observation from the true state and the sensing state."""
         p, R, v, w, q, qd = S
         dq0 = self.layout.get(xi, "joint_offset")
@@ -227,7 +227,7 @@ class ObsPipeline:
             ang_vel = (R.transpose(-1, -2) @ w.unsqueeze(-1)).squeeze(-1)
         qd_obs = st["qd_f"] if self.cfg.joint_vel_filter is not None else qd
         g_b = -R_att[..., 2, :]
-        command_p, command_R = self.mdp.motion.command_root(f)
+        command_p, command_R = self.mdp.motion.command_root(f) if command_root is None else command_root
         rel = mat_to_6d(R_att.transpose(-1, -2) @ command_R)
         parts = (q - self.mdp.default_q - dq0, qd_obs, ang_vel, g_b, a_prev, rel)
         if self.mdp.include_root_position_error:

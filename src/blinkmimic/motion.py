@@ -36,10 +36,21 @@ class HumanCommands:
     sha256: dict[str, str]
 
 
+@dataclass
+class HumanCommandAnchor:
+    """Per-world offsets fixed when human control is engaged."""
+
+    frame: torch.Tensor
+    wrist_shift: torch.Tensor
+    wrist_rotation: torch.Tensor
+    joint_shift: torch.Tensor
+
+
 class MotionLib:
     def __init__(self, files: list[str], kin: Kinematics, device: str, load_motion: Callable[[str], MotionArrays],
                  causal_goal: bool = False):
         self.device = device
+        self.q_lo, self.q_hi = kin.q_lo, kin.q_hi
         self.names = [os.path.splitext(os.path.basename(f))[0] for f in files]
         ps, qs, js = [], [], []
         object_ps, object_qs = [], []
@@ -205,13 +216,17 @@ class MotionLib:
         values = [torch.cat(field).to(self.device) for field in zip(*clips)]
         self.human_commands = HumanCommands(*values, digests)
 
-    def command_root(self, f: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def command_root(self, f: torch.Tensor, anchor: HumanCommandAnchor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         commands = self.human_commands
         if commands is None:
             return self.root_p[f], self.root_R[f]
+        if anchor is not None:
+            return commands.p[f] + anchor.wrist_shift, mm3(commands.R[f], anchor.wrist_rotation)
         return commands.p[f], commands.R[f]
 
-    def command_joints(self, f: torch.Tensor) -> torch.Tensor:
+    def command_joints(self, f: torch.Tensor, anchor: HumanCommandAnchor | None = None) -> torch.Tensor:
+        if anchor is not None:
+            return torch.clamp(self.human_commands.q[f] + anchor.joint_shift, self.q_lo, self.q_hi)
         return (self.q if self.human_commands is None else self.human_commands.q)[f]
 
     def set_ref_contact(self, feet: list[int], margin: float = 0.015, vmax: float = 0.5, q: float = 0.05) -> None:
@@ -235,7 +250,7 @@ class MotionLib:
         fut = f.unsqueeze(-1) + torch.arange(1, K + 1, device=f.device)
         return torch.minimum(fut, end.unsqueeze(-1))
 
-    def goal(self, f: torch.Tensor, K: int) -> torch.Tensor:
+    def goal(self, f: torch.Tensor, K: int, anchor: HumanCommandAnchor | None = None) -> torch.Tensor:
         """Goal features from the reference.
 
         The released recipe uses K future frames and central-difference velocities.  Causal mode repeats
@@ -243,6 +258,18 @@ class MotionLib:
         frame or derivative computed from one.
         """
         commands = self.human_commands
+        if anchor is not None:
+            position, orientation = self.command_root(f, anchor)
+            joints = self.command_joints(f, anchor)
+            previous = torch.maximum(f - 1, anchor.frame)
+            qd = (joints - self.command_joints(previous, anchor)) / CONTROL_DT
+            rotation = mat_to_6d(mm3(yaw_mat(orientation).transpose(-1, -2), orientation))
+            Rt = anchor.wrist_rotation.transpose(-1, -2)
+            elapsed = (f > anchor.frame).unsqueeze(-1)
+            linear = mv3(Rt, commands.v_local[f]) * elapsed
+            angular = mv3(Rt, commands.w_local[f]) * elapsed
+            frame_features = torch.cat((torch.zeros_like(position), rotation, linear, angular, joints, qd * 0.1), -1)
+            return frame_features.unsqueeze(1).expand(-1, K, -1).reshape(f.shape[0], -1)
         if commands is not None:
             position, orientation, joints = commands.p, commands.R, commands.q
             fut = f.unsqueeze(-1).expand(-1, K)

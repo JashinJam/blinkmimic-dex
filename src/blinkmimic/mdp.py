@@ -158,13 +158,13 @@ class MDP:
         self.feet: list[int] = []
 
     # ---------------- observation ----------------
-    def obs(self, S, a_prev, xi, f) -> torch.Tensor:
+    def obs(self, S, a_prev, xi, f, command_root=None) -> torch.Tensor:
         """Noise-free proprioceptive observation (+ reference-relative root orientation)."""
         p, R, v, w, q, qd = S
         Rt = R.transpose(-1, -2)
         dq0 = xi[..., 1 : 1 + q.shape[-1]]
         g_b = -R[..., 2, :]  # R^T (0,0,-1)
-        command_p, command_R = self.motion.command_root(f)
+        command_p, command_R = self.motion.command_root(f) if command_root is None else command_root
         rel = mat_to_6d(mm3(Rt, command_R))
         parts = (q - self.default_q - dq0, qd, mv3(Rt, w), g_b, a_prev, rel)
         if self.include_root_position_error:

@@ -26,7 +26,7 @@ from mjlab.utils.spec_config import CollisionCfg
 
 from .dr import DomainRandomizer, XiLayout
 from .mdp import MAX_STEP_REWARD, MDP, flatten_state
-from .motion import CONTROL_DT, MotionLib
+from .motion import CONTROL_DT, HumanCommandAnchor, MotionLib
 from .robot import RobotSpec
 from .rotations import mat_to_quat, mm3, mv3, quat_slerp, quat_to_mat, so3_exp, so3_log
 from .sensing import ObsPipeline
@@ -209,13 +209,15 @@ class TrackingSim:
                  task_object_fail_m: float | None = None, task_object_fail_grace_steps: int = 15,
                  object_ref_velocity: bool = False, action_mode: str = "legacy",
                  residual_scale: float = 0.5, residual_clip: float = 0.6, residual_ema: float = 0.5,
-                 context_mjcfs: dict[str, str] | None = None):  # fmt: skip
+                 context_mjcfs: dict[str, str] | None = None, human_command_anchor: bool = False):  # fmt: skip
         """``randomize`` (default: not eval_mode) switches domain randomization, observation noise and
         delay, and pushes; ``eval_mode`` switches evaluation bookkeeping (no auto-reset, episode starts
         exactly on the reference)."""
         self.device = device
         if motion.human_commands is not None and not (robot.kinematic_root and action_mode == "dex_residual" and dynamic_object):
             raise ValueError("human commands require a kinematic wrist, dex_residual, and a free dynamic object")
+        if human_command_anchor and motion.human_commands is None:
+            raise ValueError("human-command anchoring requires a human command cache")
         scene_cfg = make_scene_cfg(robot, num_envs, object_mjcf, dynamic_object, object_mjcfs)
         context_mjcfs = context_mjcfs or {}
         fixture_paths = tuple(dict.fromkeys(context_mjcfs.values()))
@@ -389,6 +391,12 @@ class TrackingSim:
         self.bin_prev = torch.where((prev >= 0) & (motion.bin_clip[prev.clamp(min=0)] == motion.bin_clip), prev, prev + 1)
         self.done_eval = torch.zeros(self.N, dtype=torch.bool, device=dev)
         self.failed_eval = torch.zeros(self.N, dtype=torch.bool, device=dev)
+        self.human_anchor = None
+        if human_command_anchor:
+            self.human_anchor = HumanCommandAnchor(
+                self.f.clone(), torch.zeros(self.N, 3, device=dev), torch.zeros(self.N, 3, 3, device=dev),
+                torch.zeros_like(self.a_prev),
+            )
         self.reset(torch.arange(self.N, device=dev))
 
     def _write_object_pose(self, frames: torch.Tensor, env_ids: torch.Tensor) -> None:
@@ -650,6 +658,13 @@ class TrackingSim:
         self.ep_ret.index_fill_(0, env_ids, 0.0)
         self.randomizer.reset(self.xi, env_ids)  # after scene.reset, which would restore actuator defaults
         self.obs_fresh.index_fill_(0, env_ids, True)
+        if self.human_anchor is not None:
+            anchor, commands = self.human_anchor, m.human_commands
+            actual_p, actual_R, _, _, actual_q, _ = self.state()
+            anchor.frame[env_ids] = frames
+            anchor.wrist_shift[env_ids] = actual_p[env_ids] - commands.p[frames]
+            anchor.wrist_rotation[env_ids] = mm3(commands.R[frames].transpose(-1, -2), actual_R[env_ids])
+            anchor.joint_shift[env_ids] = actual_q[env_ids] - commands.q[frames]
 
     def use_static_focus(self):
         """Keep the focus distribution and share in fixed device tensors (updated in place by set_focus), so a captured
@@ -675,6 +690,8 @@ class TrackingSim:
         N, dev, m, c = self.N, self.device, self.motion, self.spec.dr
         d = mask
         d1 = d.unsqueeze(-1)
+        if self.human_anchor is not None:
+            raise ValueError("human-command anchoring requires the per-world reset path")
         if frames is None:
             frames, bins = self.sample_frames(N, gate=d.any())
         else:
@@ -752,6 +769,9 @@ class TrackingSim:
         self.sim.forward()
 
     # ------------------------------------------------------------------ observation
+    def command_goal(self, K: int) -> torch.Tensor:
+        return self.motion.goal(self.f, K, self.human_anchor)
+
     def _imu_site(self) -> tuple[torch.Tensor, torch.Tensor]:
         d = self.sim.data.sensordata
         return d[:, self._gyro_adr : self._gyro_adr + 3], d[:, self._accel_adr : self._accel_adr + 3]
@@ -759,8 +779,9 @@ class TrackingSim:
     def observe(self) -> torch.Tensor:
         """Policy observation of the current state (training: noisy; eval: noise- and delay-free)."""
         S = self.state()
+        command_root = self.motion.command_root(self.f, self.human_anchor) if self.human_anchor is not None else None
         if not self.pipe.stateful:
-            o = self.mdp.obs(S, self.a_prev, self.xi, self.f)
+            o = self.mdp.obs(S, self.a_prev, self.xi, self.f, command_root)
             self._obs = self.mdp.add_noise(o) if self.randomize else o
             return self._obs
         if self._obs_state is None or self.obs_fresh.any():
@@ -770,11 +791,11 @@ class TrackingSim:
             gyro = (Rs.transpose(-1, -2) @ S[3].unsqueeze(-1)).squeeze(-1)
             accel = Rs[..., 2, :] * 9.81
             init = self.pipe.init_state(S, self.xi, gyro, accel)
-            init["prev_raw"] = self.pipe.raw_obs(init, S, self.a_prev, self.xi, self.f)
+            init["prev_raw"] = self.pipe.raw_obs(init, S, self.a_prev, self.xi, self.f, command_root)
             st = init if self._obs_state is None else {k: torch.where(fresh, init[k], x) for k, x in self._obs_state.items()}
         else:
             st = self._obs_state
-        raw = self.pipe.raw_obs(st, S, self.a_prev, self.xi, self.f)
+        raw = self.pipe.raw_obs(st, S, self.a_prev, self.xi, self.f, command_root)
         self._obs, self._obs_state = self.pipe.observe(st, raw, noise=self.randomize, delay=self.randomize)
         self.obs_fresh[:] = False
         return self._obs
@@ -821,7 +842,7 @@ class TrackingSim:
         ep_step = self.ep_step.clone()
         if human_wrist:
             start_p, start_R = S[:2]
-            target_p, target_R = self.motion.command_root(f)
+            target_p, target_R = self.motion.command_root(f, self.human_anchor)
             start_quat, target_quat = mat_to_quat(start_R), mat_to_quat(target_R)
             wrist_v = (target_p - start_p) / CONTROL_DT
             wrist_w = so3_log(mm3(target_R, start_R.transpose(-1, -2))) / CONTROL_DT
@@ -831,7 +852,7 @@ class TrackingSim:
         if self.action_mode == "dex_residual":
             raw = dex_raw_residual(a, self.residual_scale, self.residual_clip)
             residual = self.residual_ema * raw + (1.0 - self.residual_ema) * self.residual_prev
-            q_ref = self.motion.command_joints(f)
+            q_ref = self.motion.command_joints(f, self.human_anchor)
             target = q_ref + residual
             act = raw
             if os.environ.get("BLINKMIMIC_DEBUG_ACTION") == "1" and not self._dbg_action:
