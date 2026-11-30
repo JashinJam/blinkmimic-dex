@@ -26,7 +26,7 @@ from mjlab.utils.spec_config import CollisionCfg
 
 from .dr import DomainRandomizer, XiLayout
 from .mdp import MAX_STEP_REWARD, MDP, flatten_state
-from .motion import CONTROL_DT, HumanCommandAnchor, MotionLib
+from .motion import CONTROL_DT, OBJECT_POSE_GOAL_DIM, HumanCommandAnchor, MotionLib
 from .robot import RobotSpec
 from .rotations import mat_to_quat, mm3, mv3, quat_slerp, quat_to_mat, so3_exp, so3_log
 from .sensing import ObsPipeline
@@ -795,8 +795,26 @@ class TrackingSim:
         self.sim.forward()
 
     # ------------------------------------------------------------------ observation
+    def goal_dim(self, K: int) -> int:
+        object_dim = OBJECT_POSE_GOAL_DIM if self.motion.object_pose_goal_offsets is not None else 0
+        return self.motion.goal_dim(K) + object_dim
+
     def command_goal(self, K: int) -> torch.Tensor:
-        return self.motion.goal(self.f, K, self.human_anchor)
+        hand_goal = self.motion.goal(self.f, K, self.human_anchor)
+        if self.motion.object_pose_goal_offsets is None:
+            return hand_goal
+        if not self.dynamic_object or not self.objects:
+            raise ValueError("object pose goals require a dynamically simulated object")
+        qpos = self.sim.data.qpos
+        wrist_q = qpos[:, self.robot.indexing.free_joint_q_adr]
+        object_address = (self._object_qadr[self.active_object_index] if self._object_qadr is not None
+                          else self.objects[0].indexing.free_joint_q_adr)
+        object_q = qpos.gather(1, object_address.expand(self.N, -1))
+        object_goal = self.motion.object_pose_goal(
+            self.f, quat_to_mat(wrist_q[:, 3:7]), object_q[:, :3] - self.scene.env_origins,
+            quat_to_mat(object_q[:, 3:7]),
+        )
+        return torch.cat((hand_goal, object_goal), dim=-1)
 
     def _imu_site(self) -> tuple[torch.Tensor, torch.Tensor]:
         d = self.sim.data.sensordata

@@ -154,6 +154,10 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
     if rotation_goal and not args.dynamic_object:
         raise ValueError("an object rotation goal requires free-object evaluation")
     motion.set_object_rotation_goal(rotation_goal)
+    object_pose_goal = bool(a_.get("pi_object_pose_goal", False))
+    if object_pose_goal and (not args.dynamic_object or not a_.get("pi_object_state") or a_.get("tactile_gru")):
+        raise ValueError("object pose goals are only available to the privileged free-object Actor")
+    motion.set_object_pose_goal(object_pose_goal)
     K, Hh = a_["goal_frames"], a_["hist"]
     tactile = bool(a_.get("tactile_gru", False))
     privileged_object = bool(a_.get("pi_object_state", False))
@@ -163,7 +167,7 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
     tactile_hidden = int(a_.get("tactile_hidden", 128))
     networks.AMP_DTYPE = torch.bfloat16 if a_.get("amp", "none") == "bf16" else None
     widths = lambda key, default: tuple(int(x) for x in a_.get(key, default).split(","))  # noqa: E731
-    pi = Policy(mdp.obs_dim, motion.goal_dim(K), robot.num_joints, hist=Hh, enc_hidden=widths("enc_hidden", "2048,1024,512,256"),
+    pi = Policy(mdp.obs_dim, env.goal_dim(K), robot.num_joints, hist=Hh, enc_hidden=widths("enc_hidden", "2048,1024,512,256"),
                 dec_hidden=widths("dec_hidden", "2048,1024,512,256"),
                 context_dim=tactile_z_dim if tactile else 0,
                 context_input_dim=mdp.obs_dim + TACTILE_DIM if tactile else 0,

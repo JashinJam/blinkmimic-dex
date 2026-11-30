@@ -18,6 +18,8 @@ from .rotations import mat_to_6d, mm3, mv3, quat_slerp, quat_to_mat, so3_log, ya
 
 CONTROL_DT = 0.02
 BIN_FRAMES = 50  # 1 s bins for return-based reset sampling
+OBJECT_POSE_GOAL_OFFSETS = (0, 5, 10)
+OBJECT_POSE_GOAL_DIM = 6 * len(OBJECT_POSE_GOAL_OFFSETS)
 
 
 GOAL_Q_OFFSET = 15  # index of the joint positions q(f+1) in the goal vector (first future frame: dp 3, rot 6, v 3, w 3, then q)
@@ -118,6 +120,7 @@ class MotionLib:
         self.goal_root_v, self.goal_root_w, self.goal_qd = cat(goal_v), cat(goal_w), cat(goal_qd)
         self.causal_goal = bool(causal_goal)
         self.object_rotation_goal = False
+        self.object_pose_goal_offsets: torch.Tensor | None = None
         self.human_commands: HumanCommands | None = None
         if object_mode:
             self.object_p = cat(object_ps)
@@ -192,6 +195,28 @@ class MotionLib:
         if enabled and (not self.causal_goal or self.human_commands is not None or self.object_R is None):
             raise ValueError("object rotation goals require a causal offline object reference")
         self.object_rotation_goal = bool(enabled)
+
+    def set_object_pose_goal(self, enabled: bool) -> None:
+        """Select wrist-frame object tracking errors for the privileged offline Actor."""
+        if enabled and (not self.causal_goal or self.human_commands is not None
+                        or self.object_p is None or self.object_rotation_goal):
+            raise ValueError("object pose goals require the offline object reference and an unaugmented hand goal")
+        self.object_pose_goal_offsets = self.clip_end.new_tensor(OBJECT_POSE_GOAL_OFFSETS) if enabled else None
+
+    def object_pose_goal(self, f: torch.Tensor, wrist_R: torch.Tensor,
+                         object_p: torch.Tensor, object_R: torch.Tensor) -> torch.Tensor:
+        """Describe current and short-horizon object targets relative to the measured pose."""
+        offsets = self.object_pose_goal_offsets
+        if offsets is None:
+            raise ValueError("object pose goals have not been enabled")
+        frames = torch.minimum(f[:, None] + offsets, self.clip_end[self.clip_id[f], None])
+        wrist_axes = wrist_R.transpose(-1, -2)[:, None]
+        position = mv3(wrist_axes, self.object_p[frames] - object_p[:, None]) / .03
+        world_rotation = mm3(self.object_R[frames], object_R.transpose(-1, -2)[:, None])
+        rotation = mv3(wrist_axes, so3_log(world_rotation)) / (np.pi / 6.)
+        position = position * (4. / position.norm(dim=-1, keepdim=True).clamp_min(4.))
+        rotation = rotation * (4. / rotation.norm(dim=-1, keepdim=True).clamp_min(4.))
+        return torch.cat((position, rotation), dim=-1).flatten(1)
 
     def load_human_commands(self, directory: str | Path) -> None:
         """Bind command-only 60 Hz capture/50 Hz control caches to the existing clip clock."""
