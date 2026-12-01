@@ -56,15 +56,13 @@ def mat_to_quat(m: torch.Tensor) -> torch.Tensor:
         ),
         dim=-2,
     )
-    idx = torch.stack((qw, qx, qy, qz), -1).argmax(-1)
-    if m.requires_grad and torch.is_grad_enabled():
-        # The gather backward uses a CUDA scatter indexed by argmax. Keep the
-        # same winning quaternion while using masked gradients for the candidates.
-        q0, q1, q2, q3 = cands.unbind(-2)
-        index = idx.unsqueeze(-1)
-        q = torch.where(index == 0, q0, torch.where(index == 1, q1, torch.where(index == 2, q2, q3)))
-    else:
-        q = torch.gather(cands, -2, idx[..., None, None].expand(idx.shape + (1, 4))).squeeze(-2)
+    # Resolve ties in candidate order, as argmax does. The mask avoids
+    # CUDA gather/scatter indexing in both the rollout and its backward pass.
+    q0, q1, q2, q3 = cands.unbind(-2)
+    use_w = (qw >= qx) & (qw >= qy) & (qw >= qz)
+    use_x = (qx >= qy) & (qx >= qz)
+    q = torch.where(use_w[..., None], q0,
+                    torch.where(use_x[..., None], q1, torch.where((qy >= qz)[..., None], q2, q3)))
     q = F.normalize(q, dim=-1)
     return q * torch.where(q[..., :1] < 0, -1.0, 1.0)
 
