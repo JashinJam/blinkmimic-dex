@@ -16,6 +16,8 @@ from mjlab.actuator import BuiltinPositionActuatorCfg
 from mjlab.entity import EntityArticulationInfoCfg, EntityCfg
 
 from blinkmimic.robot import MotionArrays, RobotSpec
+from blinkmimic.dr import DomainRandCfg
+from blinkmimic.sensing import SensingCfg
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 ASSET_DIR = os.path.join(REPO, "assets", "sharpa")
@@ -137,7 +139,18 @@ SPEC = RobotSpec(
     default_joint_pos={".*": 0.0},
     action_scale={name: 0.25 * _ACTUATOR[name][1] / _ACTUATOR[name][0] for name in JOINT_NAMES},
     com_body="sharpa_root",
-    com_range=((-0.01, 0.01), (-0.01, 0.01), (-0.01, 0.01)),
+    com_range=((0, 0), (0, 0), (0, 0)),
+    dr=DomainRandCfg(
+        friction_range=(0.7, 1.2),
+        joint_offset={},
+        reset_pos=(0.005, 0.005, 0.005),
+        reset_rot=(0.03, 0.03, 0.03),
+        reset_lin_vel=(0, 0, 0),
+        reset_ang_vel=(0, 0, 0),
+        reset_joint_pos=0.03,
+    ),
+    sensing=SensingCfg(noise_joint_pos=0.005, noise_joint_vel=0.05, noise_ang_vel=0.02,
+                       noise_gravity=0.01, noise_ref_ori=0.01),
     robot_cfg=get_robot_cfg,
     motion_dir=MOTION_DIR,
     motion_glob="*.npz",

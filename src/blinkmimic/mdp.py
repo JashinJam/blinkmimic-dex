@@ -147,6 +147,7 @@ class MDP:
                  include_root_position_error: bool = False,
                  task_object_fail_m: float | None = None, wrist_residual: bool = False):  # fmt: skip
         self.kin, self.motion, self.cfg = kin, motion, cfg
+        self.kinematic_root = getattr(kin, "kinematic_root", False)
         self.task_object_fail_m = task_object_fail_m
         self.default_q = default_q
         mid, half = (kin.q_lo + kin.q_hi) / 2, (kin.q_hi - kin.q_lo) / 2
@@ -159,10 +160,26 @@ class MDP:
         self.include_root_position_error = include_root_position_error
         self.obs_dim, self.xi_dim = obs_dim(J, include_root_position_error, self.action_dim), xi_dim
         self.critic_extra = J + len(kin.tracked_idx) * 3 + 3 + 6 + self.xi_dim
+        if self.full_wrist_reference:
+            self.critic_extra += 9  # world wrist position and full 6D rotation
         self.obs_noise = obs_noise(sensing, J, include_root_position_error, self.action_dim).to(dev)
         self.obs_scale = obs_scale(J, include_root_position_error, self.action_dim).to(dev)
         # InstantTrack contact reward (training only): tracked-body indices of the feet, set by the trainer
         self.feet: list[int] = []
+
+    @property
+    def full_wrist_reference(self):
+        return self.kinematic_root and not getattr(self.motion, "legacy_goal", False)
+
+    def wrist_basis_t(self, R):
+        return (R if self.full_wrist_reference else yaw_mat(R)).transpose(-1, -2)
+
+    def align_reference_points(self, points, p, R, rp, rR, *, full_wrist):
+        dR = mm3(R, rR.transpose(-1, -2))
+        if not full_wrist:
+            dR = yaw_mat(dR)
+            p = torch.cat((p[..., :2], rp[..., 2:3]), -1)
+        return p.unsqueeze(-2) + mv3(dR.unsqueeze(-3), points - rp.unsqueeze(-2)), dR
 
     # ---------------- observation ----------------
     def obs(self, S, a_prev, xi, f, command_root=None) -> torch.Tensor:
@@ -175,7 +192,7 @@ class MDP:
         rel = mat_to_6d(mm3(Rt, command_R))
         parts = (q - self.default_q - dq0, qd, mv3(Rt, w), g_b, a_prev, rel)
         if self.include_root_position_error:
-            parts += (mv3(yaw_mat(R).transpose(-1, -2), command_p - p),)
+            parts += (mv3(self.wrist_basis_t(R), command_p - p),)
         return torch.cat(parts, -1)
 
     def add_noise(self, o: torch.Tensor) -> torch.Tensor:
@@ -194,9 +211,8 @@ class MDP:
         bp, bR, bv, bw = self.kin.forward(p, R, v, w, q, qd)
         rp, rR = m.root_p[f], m.root_R[f]
         # reference bodies re-anchored to the robot's root (xy + yaw), as in BeyondMimic
-        dR = yaw_mat(mm3(R, rR.transpose(-1, -2)))
-        anchor = torch.cat((p[..., :2], rp[..., 2:3]), -1)
-        ref_bp = anchor.unsqueeze(-2) + mv3(dR.unsqueeze(-3), m.body_p[f] - rp.unsqueeze(-2))
+        ref_bp, dR = self.align_reference_points(m.body_p[f], p, R, rp, rR,
+                                                  full_wrist=self.full_wrist_reference and c.profile == "wuji_v1")
         ref_bR = mm3(dR.unsqueeze(-3), m.body_R[f])
         e_pos = ((ref_bp - bp) ** 2).sum(-1).mean(-1)
         e_ori = rot_angle_sq(ref_bR, bR).mean(-1)
@@ -361,17 +377,26 @@ class MDP:
             alive = alive * torch.sigmoid((self.task_object_fail_m - e_obj_pos) / 0.02)
         return 1 - alive
 
-    def critic_features(self, S, f, xi, object_state: torch.Tensor | None = None, *, scene_ctx=None) -> torch.Tensor:
+    def object_tracking_error(self, S, f, object_state):
+        """Eight training-only pose errors for the current object reference."""
+        p, R = S[:2]
+        obj_p = p + mv3(R, object_state[..., :3])
+        obj_R = mm3(R, so3_exp(object_state[..., 3:6]))
+        e_p = self.motion.object_p[f] - obj_p
+        e_rot = so3_log(mm3(obj_R.transpose(-1, -2), self.motion.object_R[f]))
+        return torch.cat((mv3(R.transpose(-1, -2), e_p), e_rot,
+                          torch.linalg.vector_norm(e_p, dim=-1, keepdim=True),
+                          torch.linalg.vector_norm(e_rot, dim=-1, keepdim=True)), dim=-1)
+
+    def critic_features(self, S, f, xi, object_state: torch.Tensor | None = None, *,
+                        scene_ctx=None, hand_object=None) -> torch.Tensor:
         """Critic input: invariant state, goal, sim context, and robot-vs-reference errors."""
         m = self.motion
         p, R, v, w, q, qd = S
-        H = yaw_mat(R)
-        Ht = H.transpose(-1, -2)
+        Ht = self.wrist_basis_t(R)
         rp, rR = m.root_p[f], m.root_R[f]
         bp = self.kin.forward(p, R, v, w, q, qd)[0]
-        dR = yaw_mat(mm3(R, rR.transpose(-1, -2)))
-        anchor = torch.cat((p[..., :2], rp[..., 2:3]), -1)
-        ref_bp = anchor.unsqueeze(-2) + mv3(dR.unsqueeze(-3), m.body_p[f] - rp.unsqueeze(-2))
+        ref_bp, _ = self.align_reference_points(m.body_p[f], p, R, rp, rR, full_wrist=self.full_wrist_reference)
         e_body = mv3(Ht.unsqueeze(-3), ref_bp - bp).flatten(-2)
         e_root = mv3(Ht, rp - p)
         rel = mat_to_6d(mm3(R.transpose(-1, -2), rR))
@@ -380,4 +405,8 @@ class MDP:
             parts += (object_state,)
         if scene_ctx is not None:
             parts += (scene_ctx,)
+        if self.full_wrist_reference:
+            parts += (p, mat_to_6d(R))
+        if hand_object is not None:
+            parts += (hand_object, self.object_tracking_error(S, f, object_state))
         return torch.cat(parts, -1)

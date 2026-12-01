@@ -52,6 +52,8 @@ class MotionLib:
     def __init__(self, files: list[str], kin: Kinematics, device: str, load_motion: Callable[[str], MotionArrays],
                  causal_goal: bool = False):
         self.device = device
+        self.kinematic_root = kin.kinematic_root
+        self.legacy_goal = False
         self.q_lo, self.q_hi = kin.q_lo, kin.q_hi
         self.names = [os.path.splitext(os.path.basename(f))[0] for f in files]
         ps, qs, js = [], [], []
@@ -285,12 +287,11 @@ class MotionLib:
     def goal(self, f: torch.Tensor, K: int, anchor: HumanCommandAnchor | None = None) -> torch.Tensor:
         """Goal features from the reference.
 
-        The released recipe uses K future frames and central-difference velocities.  Causal mode repeats
-        the current frame K times and uses backward differences, so the policy receives no future reference
-        frame or derivative computed from one.
+        The released recipe uses K future frames and central differences. Causal mode uses the
+        most recent K frames from this clip, with backward differences and start-frame padding.
         """
         commands = self.human_commands
-        if anchor is not None:
+        if anchor is not None and self.legacy_goal:
             position, orientation = self.command_root(f, anchor)
             joints = self.command_joints(f, anchor)
             previous = torch.maximum(f - 1, anchor.frame)
@@ -304,21 +305,43 @@ class MotionLib:
             return frame_features.unsqueeze(1).expand(-1, K, -1).reshape(f.shape[0], -1)
         if commands is not None:
             position, orientation, joints = commands.p, commands.R, commands.q
-            fut = f.unsqueeze(-1).expand(-1, K)
             goal_v_local, goal_w_local, goal_qd = commands.v_local, commands.w_local, commands.qd
         elif self.causal_goal:
             position, orientation, joints = self.root_p, self.root_R, self.q
-            fut = f.unsqueeze(-1).expand(-1, K)
             goal_v_local, goal_w_local, goal_qd = self.goal_root_v_local, self.goal_root_w_local, self.goal_qd
         else:
             position, orientation, joints = self.root_p, self.root_R, self.q
-            fut = self.future_frames(f, K)
             goal_v_local, goal_w_local, goal_qd = self.root_v_local, self.root_w_local, self.qd
-        H = yaw_mat(orientation[f])  # (B,3,3)
-        Ht = H.transpose(-1, -2).unsqueeze(1)
-        dp = mv3(Ht, position[fut] - position[f].unsqueeze(1))
-        rot = mat_to_6d(mm3(Ht, orientation[fut]))
-        feats = torch.cat((dp, rot, goal_v_local[fut], goal_w_local[fut], joints[fut], goal_qd[fut] * 0.1), -1)
+        if self.causal_goal or commands is not None:
+            start = self.clip_start[self.clip_id[f]]
+            if anchor is not None:
+                start = torch.maximum(start, anchor.frame)
+            offsets = torch.arange(K - 1, -1, -1, device=f.device)
+            frames = f.unsqueeze(-1).expand(-1, K) if self.legacy_goal else torch.maximum(
+                f.unsqueeze(-1) - offsets, start.unsqueeze(-1))
+        else:
+            frames = self.future_frames(f, K)
+        p, R = position[f], orientation[f]
+        p_hist, R_hist, q_hist = position[frames], orientation[frames], joints[frames]
+        v_hist, w_hist, qd_hist = goal_v_local[frames], goal_w_local[frames], goal_qd[frames]
+        if anchor is not None:
+            shift, rotation = anchor.wrist_shift.unsqueeze(1), anchor.wrist_rotation.unsqueeze(1)
+            p, R = self.command_root(f, anchor)
+            p_hist, R_hist = p_hist + shift, mm3(R_hist, rotation)
+            q_shift = anchor.joint_shift.unsqueeze(1)
+            q_hist = (q_hist + q_shift).clamp(self.q_lo, self.q_hi)
+            previous = torch.maximum(frames - 1, start.unsqueeze(-1))
+            q_prev = (joints[previous] + q_shift).clamp(self.q_lo, self.q_hi)
+            qd_hist = (q_hist - q_prev) / CONTROL_DT
+            elapsed = (frames > start.unsqueeze(-1)).unsqueeze(-1)
+            v_hist = mv3(rotation.transpose(-1, -2), v_hist) * elapsed
+            w_hist = mv3(rotation.transpose(-1, -2), w_hist) * elapsed
+        full_wrist = self.kinematic_root and not self.legacy_goal
+        basis = R if full_wrist else yaw_mat(R)
+        basis_t = basis.transpose(-1, -2).unsqueeze(1)
+        dp = mv3(basis_t, p_hist - p.unsqueeze(1))
+        rot = mat_to_6d(R_hist if full_wrist else mm3(basis_t, R_hist))
+        feats = torch.cat((dp, rot, v_hist, w_hist, q_hist, qd_hist * 0.1), -1)
         hand_goal = feats.reshape(f.shape[0], -1)
         if not self.object_rotation_goal:
             return hand_goal

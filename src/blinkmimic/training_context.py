@@ -4,6 +4,21 @@ import torch
 from torch.nn.functional import one_hot
 
 
+def finger_pd_target(reference, executed_action):
+    """The fingers are the last J channels of a wrist-first executed action."""
+    return reference + executed_action[..., -reference.shape[-1]:]
+
+
+def object_error_floor():
+    return torch.tensor([1e-3] * 3 + [5e-3] * 3 + [2e-2] * 3 + [5e-2] * 3 + [1.0])
+
+
+def normalized_model_error(error, std, has_object):
+    if has_object:
+        error, std = error[..., :-1], std[:-1]  # the active flag is held constant
+    return (error / std).square().mean(-1)
+
+
 def scene_context_table(clip_names, clip_object_ids, device):
     """One row per clip: object identity followed by the clip/fixture slot."""
     if len(clip_names) != len(clip_object_ids) or not clip_names or any(x is None for x in clip_object_ids):

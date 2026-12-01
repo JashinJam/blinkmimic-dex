@@ -23,7 +23,7 @@ parser.add_argument("--utd", type=float, default=0.4, help="updates per vectoriz
 parser.add_argument("--horizon", type=int, default=32)
 parser.add_argument("--horizon_start", type=int, default=None)
 parser.add_argument("--horizon_ramp_iters", type=int, default=0)
-parser.add_argument("--goal_frames", type=int, default=10)
+parser.add_argument("--goal_frames", type=int, default=None, help="defaults to 5 for a kinematic wrist and 10 otherwise")
 parser.add_argument("--causal_goal", action="store_true",
                     help="use only the current reference frame and backward differences in policy goals")
 parser.add_argument("--hist", type=int, default=10)
@@ -67,6 +67,7 @@ parser.add_argument("--wm_structured", action="store_true",
                     help="semi-implicit world model: velocity increments + position corrections on top of the trapezoidal drift")
 parser.add_argument("--wm_object_rotation_geometry", action="store_true",
                     help="encode dynamic object orientation continuously and compose relative rotations")
+parser.add_argument("--object_sdf_cache", type=str, default=None, help="cache of training-only object grids")
 parser.add_argument("--wm_mirror", type=float, default=0.0,
                     help="share of each world-model batch replaced by its left-right mirror image (physical symmetry; 0 = off)")
 parser.add_argument("--pi_opt", type=str, default="adam", choices=["adam", "muon"],
@@ -300,10 +301,13 @@ import blinkmimic.rotations as rotations
 from blinkmimic.networks import Critic, Policy, WorldModel, check_pruned, policy_kwargs
 from blinkmimic.mirror import Mirror
 from blinkmimic.objective import actor_objective
+from blinkmimic.object_sdf import HAND_OBJECT_DIM, ObjectSDF
 from blinkmimic.mdp import flatten_state
 from blinkmimic.robot import get_robot
 from blinkmimic.sensing import ObsPipeline
-from blinkmimic.training_context import rollout_horizon, scene_context_table
+from blinkmimic.training_context import (
+    finger_pd_target, normalized_model_error, object_error_floor, rollout_horizon, scene_context_table,
+)
 
 torch.backends.cuda.matmul.allow_tf32 = True
 torch.backends.cudnn.allow_tf32 = True
@@ -314,6 +318,11 @@ os.makedirs(args.log_dir, exist_ok=True)
 
 robot = get_robot(args.robot)
 J = robot.num_joints
+if args.goal_frames is None:
+    args.goal_frames = 5 if robot.kinematic_root else 10
+if args.goal_frames <= 0:
+    parser.error("--goal_frames must be positive")
+args.reference_layout = "past_frames_3d_v4"
 if args.wrist_residual and (not robot.kinematic_root or args.action_mode != "dex_residual" or args.action_residual_ema != 1.0):
     raise ValueError("--wrist_residual requires a kinematic root, --action_mode dex_residual and --action_residual_ema 1")
 kin = Kinematics(robot, dev)
@@ -322,11 +331,19 @@ object_mjcfs = resolve_object_mjcfs(args.object_mjcf_dir, motion.clip_object_ids
 context_mjcfs = resolve_context_mjcfs(args.context_manifest, motion.names)
 object_enabled = args.object_mjcf is not None or object_mjcfs is not None
 frame_scene_ctx, args.scene_context_mapping = None, None
+frame_object_ids, sdf = None, None
 if args.wrist_residual and args.dynamic_object:
     object_ids = ["__single__"] * len(motion.names) if args.object_mjcf else motion.clip_object_ids
     table, args.scene_context_mapping = scene_context_table(motion.names, object_ids, dev)
     args.scene_context_mapping["fixtures"] = [context_mjcfs.get(name) for name in motion.names]
     frame_scene_ctx = table[motion.clip_id]
+    if args.wm_object_state:
+        paths = [object_mjcfs[name] for name in args.scene_context_mapping["objects"]] if object_mjcfs else [args.object_mjcf]
+        sdf = ObjectSDF(paths, args.object_sdf_cache or os.path.join(args.log_dir, "cache"), dev)
+        slots = torch.tensor(args.scene_context_mapping["clip_object_slots"], device=dev)
+        frame_object_ids = slots[motion.clip_id]
+hand_object_dim = HAND_OBJECT_DIM if sdf is not None else 0
+args.hand_object_dim = hand_object_dim
 scene_ctx_dim = 0 if frame_scene_ctx is None else frame_scene_ctx.shape[-1]
 with open(os.path.join(args.log_dir, "args.json"), "w") as stream:
     json.dump(vars(args), stream, indent=2)
@@ -349,12 +366,15 @@ mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev),
           task_object_fail_m=args.task_object_fail_m, wrist_residual=args.wrist_residual)
 pipe = ObsPipeline(robot, mdp, layout, dev, PHYSICS_DT)
 K, Hh = args.goal_frames, args.hist
+CRITIC_K = 1 if robot.kinematic_root else K
 GOAL_DIM = motion.goal_dim(K)
 OBJECT_STATE_DIM = 13 if args.wm_object_state else 0
 TACTILE_OBS_DIM = TACTILE_DIM if args.tactile_gru else 0
 if OBJECT_STATE_DIM:
     mdp.critic_extra += OBJECT_STATE_DIM
-CRITIC_IN = inv_dim(J) + mdp.critic_extra + GOAL_DIM + scene_ctx_dim
+if hand_object_dim:
+    mdp.critic_extra += hand_object_dim + 8
+CRITIC_IN = inv_dim(J) + mdp.critic_extra + motion.goal_dim(CRITIC_K) + scene_ctx_dim
 
 widths = lambda s: tuple(int(x) for x in s.split(","))  # noqa: E731
 networks.RunningNorm.no_sync = args.no_sync
@@ -363,7 +383,8 @@ rotations.ELEMENTWISE = args.fused_rot
 wm = WorldModel(J, layout.dim, use_prev_action=robot.has_action_delay or args.wrist_residual, hidden=widths(args.wm_hidden),
                 structured=args.wm_structured, dt=CONTROL_DT, object_state_dim=OBJECT_STATE_DIM,
                 object_rotation_geometry=args.wm_object_rotation_geometry, action_dim=mdp.action_dim,
-                kinematic_wrist=args.wrist_residual, scene_ctx_dim=scene_ctx_dim).to(dev)  # fmt: skip
+                kinematic_wrist=args.wrist_residual, scene_ctx_dim=scene_ctx_dim,
+                dex_pd_target=args.wrist_residual, hand_object_dim=hand_object_dim).to(dev)  # fmt: skip
 pi = Policy(mdp.obs_dim, GOAL_DIM, mdp.action_dim, hist=Hh, enc_hidden=widths(args.enc_hidden), dec_hidden=widths(args.dec_hidden),
             context_dim=args.tactile_z_dim if args.tactile_gru else 0,
             context_input_dim=mdp.obs_dim + TACTILE_OBS_DIM if args.tactile_gru else 0,
@@ -422,6 +443,8 @@ if args.resume:
     # live policy comes from "pi_live" and the average from "pi_avg"
     ck = torch.load(args.resume, map_location=dev, weights_only=False)
     assert "opt_pi" in ck, f"--resume {args.resume}: no optimizer state (use last.pt)"
+    if robot.kinematic_root and ck["args"].get("reference_layout") != args.reference_layout:
+        raise ValueError("--resume requires the causal 3D wrist reference layout")
     if ck.get("args", {}).get("wm_object_rotation_geometry", False) != args.wm_object_rotation_geometry:
         raise ValueError("--resume requires the checkpoint's --wm_object_rotation_geometry setting")
     if ck.get("args", {}).get("wrist_residual", False) != args.wrist_residual:
@@ -454,7 +477,7 @@ if args.resume:
 # per-component floors on the error normalization (pos, rot, lin vel, ang vel, q, qd increments)
 ERR_FLOOR = torch.cat((torch.full((3,), 3e-3), torch.full((3,), 5e-3), torch.full((3,), 2e-2), torch.full((3,), 5e-2),
                        torch.full((J,), 3e-3), torch.full((J,), 5e-2),
-                       torch.full((OBJECT_STATE_DIM,), 1e-2))).to(dev)  # fmt: skip
+                       object_error_floor() if OBJECT_STATE_DIM else torch.empty(0))).to(dev)  # fmt: skip
 if args.wrist_residual:
     ERR_FLOOR = ERR_FLOOR[12:]
 
@@ -463,13 +486,22 @@ def _scene_context(f):
     return None if frame_scene_ctx is None else frame_scene_ctx[f]
 
 
+def _hand_object(S, O, f):
+    return None if sdf is None else sdf.hand_features(kin, S, O, frame_object_ids[f])
+
+
+def _pd_target(a, f):
+    return finger_pd_target(motion.command_joints(f), a) if args.wrist_residual else None
+
+
 def _model_step(S, O, a, a_prev, xi_n, f, f1):
     reference_root = motion.ref_state(f1)[:4] if robot.kinematic_root else None
     if args.wrist_residual:
         wrist = a[..., :WRIST_DIM]
         preserve_reference = fixed_wrist(wrist, a_prev[..., :WRIST_DIM])
         reference_root = wrist_target(S, reference_root, wrist, CONTROL_DT, preserve_reference)
-    prediction = wm.step(S, a, a_prev, xi_n, O, reference_root=reference_root, scene_ctx=_scene_context(f))
+    prediction = wm.step(S, a, a_prev, xi_n, O, reference_root=reference_root, scene_ctx=_scene_context(f),
+                         pd_target=_pd_target(a, f), hand_object=_hand_object(S, O, f))
     return prediction if OBJECT_STATE_DIM else (prediction, None)
 
 
@@ -481,7 +513,8 @@ def _wm_rollout(s, a, a_prev, xi, f, object_s=None):
     for j in range(args.wm_window):
         fj = f[:, j]
         f1 = torch.minimum(fj + 1, motion.clip_end[motion.clip_id[fj]])
-        S, O = _model_step(S, O, a[:, j], a_prev[:, j], normalize_xi(xi[:, j]), fj, f1)
+        step = model_step_c if hand_object_dim else _model_step
+        S, O = step(S, O, a[:, j], a_prev[:, j], normalize_xi(xi[:, j]), fj, f1)
         if OBJECT_STATE_DIM:
             object_preds.append(O)
         preds.append(S)
@@ -499,9 +532,15 @@ if args.ref_contact_fix:
 def _wm_err(S_hat, O_hat, s1, O1, mask):
     std = torch.maximum(wm.inc_norm.std(), ERR_FLOOR)
     S1 = unflatten_state(s1)
-    e = (wm.state_error(S_hat, S1, O_hat, O1) / std) ** 2  # (B, k, D)
-    e = e.mean(-1)
-    return (e * mask).sum() / s1.shape[0], e[:, -1]
+    error = wm.state_error(S_hat, S1, O_hat, O1)
+    e = normalized_model_error(error, std, bool(OBJECT_STATE_DIM))
+    obj_mm = e.new_zeros(e.shape[0])
+    if OBJECT_STATE_DIM:
+        with torch.no_grad():
+            pred = S_hat[0][:, -1] + rotations.mv3(S_hat[1][:, -1], O_hat[:, -1, :3])
+            actual = S1[0][:, -1] + rotations.mv3(S1[1][:, -1], O1[:, -1, :3])
+            obj_mm = 1000 * torch.linalg.vector_norm(pred - actual, dim=-1)
+    return (e * mask).sum() / s1.shape[0], e[:, -1], obj_mm
 
 
 def _imag_action(o_hist, g, a_prev, context, object_hist):
@@ -563,15 +602,19 @@ def _critic_loss(X, Y):
 
 
 def _wm_norm_data(S0, S1, a, a_prev, xi, f, O0=None, O1=None):
-    inputs = wm.inputs(S0, a, a_prev, normalize_xi(xi), O0, reference_root=S1[:4], scene_ctx=_scene_context(f))
+    inputs = wm.inputs(S0, a, a_prev, normalize_xi(xi), O0, reference_root=S1[:4], scene_ctx=_scene_context(f),
+                       pd_target=_pd_target(a, f), hand_object=_hand_object(S0, O0, f))
     return inputs, wm.targets(S0, S1, O0, O1), wm.increments(S0, S1, O0, O1)
 
 
-def _critic_input(S, O, f, xi_n, g):
-    return torch.cat((mdp.critic_features(S, f, xi_n, O, scene_ctx=_scene_context(f)), g), dim=-1)
+def _critic_input(S, O, f, xi_n):
+    features = mdp.critic_features(S, f, xi_n, O, scene_ctx=_scene_context(f), hand_object=_hand_object(S, O, f))
+    return torch.cat((features, motion.goal(f, CRITIC_K)), dim=-1)
 
 
-wm_rollout = torch.compile(_wm_rollout)
+model_step_c = torch.compile(_model_step)
+# Keep the eight-step rollout, while compiling its larger FK/SDF step only once.
+wm_rollout = _wm_rollout if hand_object_dim else torch.compile(_wm_rollout)
 wm_err = torch.compile(_wm_err)
 imag_step = torch.compile(_imag_step)
 imag_step_sensed = torch.compile(_imag_step_sensed)
@@ -617,13 +660,14 @@ def wm_update():
     if mirror is not None:
         w = _mirror_windows(w, int(args.wm_batch * args.wm_mirror))
     S_hat, O_hat = wm_rollout(w["s"], w["a"], w["a_prev"], w["xi"], w["f"], w.get("object_s"))
-    loss, e_last = wm_err(S_hat, O_hat, w["s1"], w.get("object_s1"), w["mask"])
+    loss, e_last, obj_mm = wm_err(S_hat, O_hat, w["s1"], w.get("object_s1"), w["mask"])
     opt_wm.zero_grad(set_to_none=True)
     loss.backward()
     nn.utils.clip_grad_norm_(wm.parameters(), 1.0)
     opt_wm.step()
     m = w["mask"][:, -1]
-    return loss.detach() / args.wm_window, (e_last.detach() * m).sum() / m.sum().clamp(min=1)
+    count = m.sum()
+    return loss.detach() / args.wm_window, (e_last.detach() * m).sum() / count.clamp(min=1), (obj_mm * m).sum(), count
 
 
 def sample_valid_starts(B: int, horizon: int):
@@ -718,7 +762,7 @@ def policy_update(update_actor=True, horizon=None):
     g0 = motion.goal(f, K)
     g = g0
     S0 = S
-    Ss, Os, As, Aps, Fs, Gs, logits_energy = [], [], [], [], [], [], []
+    Ss, Os, As, Aps, Fs, logits_energy = [], [], [], [], [], []
     for _ in range(horizon):
         Aps.append(a_prev)
         if pipe.stateful:
@@ -729,7 +773,7 @@ def policy_update(update_actor=True, horizon=None):
             S, O, a_prev, o_hist, f, g, object_hist, logits = imag_step(
                 S, O, o_hist, a_prev, f, xi, xi_n, g, context, object_hist
             )
-        Ss.append(S), Os.append(O), As.append(a_prev), Fs.append(f), Gs.append(g)
+        Ss.append(S), Os.append(O), As.append(a_prev), Fs.append(f)
         if args.wrist_residual and update_actor:
             logits_energy.append(logits.square().mean())
     flat = lambda xs: torch.stack(xs).flatten(0, 1)  # noqa: E731  (H*B, ...)
@@ -741,7 +785,7 @@ def policy_update(update_actor=True, horizon=None):
     r, d = r.view(horizon, B), d.view(horizon, B)
     v_boot = None
     if not args.no_value_bootstrap:
-        v_boot = critic_target.bootstrap((critic_input_c if args.compile_more else _critic_input)(S, O, f, xi_n, g))
+        v_boot = critic_target.bootstrap((critic_input_c if args.compile_more or hand_object_dim else _critic_input)(S, O, f, xi_n))
         v_boot = v_boot.detach() + args.boot_grad_scale * (v_boot - v_boot.detach())
     # --cuda_graph: survival products as a loop (cumprod's backward reads the host)
     J, c_t, c = actor_objective(r, d, v_boot, args.gamma, loop_cumprod=GRAPH)
@@ -762,9 +806,8 @@ def policy_update(update_actor=True, horizon=None):
         S_c = tuple(torch.cat((S0[i].unsqueeze(0), torch.stack([St[i].detach() for St in Ss])), 0).flatten(0, 1) for i in range(6))
         O_c = torch.cat((s["object_s"].unsqueeze(0), torch.stack(Os).detach()), 0).flatten(0, 1) if OBJECT_STATE_DIM else None
         f_c = torch.cat((s["f"].unsqueeze(0), torch.stack(Fs)), 0).flatten()
-        g_c = torch.cat((g0.unsqueeze(0), torch.stack(Gs)), 0).flatten(0, 1)
         xi_c = xi_n.unsqueeze(0).expand(horizon + 1, -1, -1).flatten(0, 1)
-        X = critic_input_c(S_c, O_c, f_c, xi_c, g_c).view(horizon + 1, B, -1)
+        X = critic_input_c(S_c, O_c, f_c, xi_c).view(horizon + 1, B, -1)
     critic.norm.update(X[0])
     critic_target.norm.load_state_dict(critic.norm.state_dict())
     with torch.no_grad():
@@ -885,7 +928,7 @@ def _collect_core():
     out = env.step_core(a)
     buffer.add_device(out)
     S0, S1 = unflatten_state(out["s"]), unflatten_state(out["s1"])
-    wm_in, wm_out, wm_inc = (wm_norm_data_c if args.compile_more else _wm_norm_data)(
+    wm_in, wm_out, wm_inc = (wm_norm_data_c if args.compile_more or hand_object_dim else _wm_norm_data)(
         S0, S1, out["a"], out["a_prev"], out["xi"], out["f"], out.get("object_s"), out.get("object_s1"))
     wm.in_norm.update(wm_in)
     wm.out_norm.update(wm_out)
@@ -1000,7 +1043,7 @@ def collect(n_steps: int, stats: dict):
             out["failure"] = out["done"] & out["term"] & (frames + 1 < clip_end)
         buffer.add(out)
         S0, S1 = unflatten_state(out["s"]), unflatten_state(out["s1"])
-        wm_in, wm_out, wm_inc = (wm_norm_data_c if args.compile_more else _wm_norm_data)(
+        wm_in, wm_out, wm_inc = (wm_norm_data_c if args.compile_more or hand_object_dim else _wm_norm_data)(
             S0, S1, out["a"], out["a_prev"], out["xi"], out["f"], out.get("object_s"), out.get("object_s1"))
         wm.in_norm.update(wm_in)
         wm.out_norm.update(wm_out)
@@ -1237,7 +1280,7 @@ if buffer.size:
         start, _ = buffer.sample_starts(args.pi_batch, 1)
         f = start["f"]
         X0 = _critic_input(unflatten_state(start["s"]), start.get("object_s"), f,
-                           normalize_xi(start["xi"]), motion.goal(f, K))
+                           normalize_xi(start["xi"]))
         critic.norm.update(X0)
         critic_target.norm.load_state_dict(critic.norm.state_dict())
     norms = {"obs": pi.obs_norm, "goal": pi.goal_norm, "object": pi.object_norm, "critic": critic.norm}
@@ -1250,7 +1293,7 @@ if start_it == 0:
                 ",pi_lr,pi_mult,nonfinite" + (",tactile_aux_loss" if args.tactile_gru else "")
                 + (",finger_sat" if args.wrist_residual else "")
                 + ("," + ",".join(REWARD_TERM_NAMES) if args.reward_term_log else "")
-                + ",horizon,imag_gap\n")  # fmt: skip
+                + ",horizon,imag_gap" + (",wm_obj_mm" if OBJECT_STATE_DIM else "") + "\n")  # fmt: skip
     log_f.flush()
 log_header = open(log_path).readline().strip().split(",")
 LOG_EXTRA = "pi_lr" in log_header  # lr = base LR; pi_lr = policy LR (x pi_mult)
@@ -1272,7 +1315,8 @@ t_start = time.time() - wall_offset
 next_ckpt_s = wall_offset + args.ckpt_minutes * 60
 t_log = time.time()
 step_acc = 0.0
-agg = {"wm": [], "wm8": [], "pi": [], "v": [], "ir": [], "gn": [], "surv": [], "aux": [], "sat": []}
+agg = {"wm": [], "wm8": [], "obj_mm_sum": [], "obj_mm_count": [],
+       "pi": [], "v": [], "ir": [], "gn": [], "surv": [], "aux": [], "sat": []}
 policy_start = args.wm_only_iters + args.critic_warmup_iters
 ckpt_first = args.ckpt_first if args.ckpt_first is not None else args.ckpt_every
 DECAY_AT = [None]  # --lr_decay_ret: iteration of the trigger
@@ -1315,7 +1359,10 @@ for it in range(start_it, args.iterations):
     if args.wm_failure_frac:
         failure_starts = buffer.failure_window_starts(args.wm_window, args.wm_failure_horizon)
     for _ in range(args.wm_batches):
-        l, e8 = wm_update_g()
+        l, e8, obj_mm_sum, obj_mm_count = wm_update_g()
+        if OBJECT_STATE_DIM:
+            agg["obj_mm_sum"].append(obj_mm_sum)
+            agg["obj_mm_count"].append(obj_mm_count)
     agg["wm"].append(l), agg["wm8"].append(e8)
     if it == args.wm_only_iters and args.critic_warmup_iters:
         print(f"critic-only warmup starts at iteration {it + 1}", flush=True)
@@ -1353,6 +1400,13 @@ for it in range(start_it, args.iterations):
         imag_gap = row[7] - row[10] if agg["ir"] else ""
         if "horizon" in log_header:
             extra.extend((horizon, imag_gap))
+        obj_mm_text = ""
+        if "wm_obj_mm" in log_header:
+            sums = torch.stack(agg["obj_mm_sum"]).sum()
+            count = torch.stack(agg["obj_mm_count"]).sum()
+            obj_mm = float(sums / count.clamp_min(1))
+            extra.append(obj_mm)
+            obj_mm_text = f" wm_obj_mm {obj_mm:.3f}"
         log_f.write(",".join(f"{x:.6g}" if isinstance(x, float) else str(x) for x in row + extra) + "\n")
         deadline = args.lr_decay_by > 0 and it + 1 >= args.lr_decay_by
         if args.lr_decay_ret > 0 and DECAY_AT[0] is None and (row[12] >= args.lr_decay_ret or deadline):
@@ -1362,7 +1416,7 @@ for it in range(start_it, args.iterations):
         log_f.flush()
         aux_text = f" aux {mean(agg['aux']):.4f}" if args.tactile_gru else ""
         gap_text = f"{imag_gap:+.3f}" if agg["ir"] else "n/a"
-        print(f"it {it + 1} | H={horizon} | {wall_h:.3f} h | wm {row[3]:.4f} e8 {row[4]:.4f} | pi {row[5]:.3f} v {row[6]:.4f} imag_r {row[7]:.3f} surv {row[9]:.3f}{aux_text} "
+        print(f"it {it + 1} | H={horizon} | {wall_h:.3f} h | wm {row[3]:.4f} e8 {row[4]:.4f}{obj_mm_text} | pi {row[5]:.3f} v {row[6]:.4f} imag_r {row[7]:.3f} surv {row[9]:.3f}{aux_text} "
               f"| sim_r {row[10]:.3f} imag_gap {gap_text} ep_len {row[11]:.1f} ep_ret {row[12]:.3f} term {term_frac:.2f} task_fail {task_fail_frac:.2f} | {ips:.2f} it/s", flush=True)  # fmt: skip
         stats = {k: [] for k in stats}
         agg = {k: [] for k in agg}

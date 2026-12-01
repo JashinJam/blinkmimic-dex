@@ -19,6 +19,7 @@ class Kinematics:
     def __init__(self, robot: RobotSpec, device: str):
         m = mujoco.MjModel.from_xml_path(robot.mjcf_path)
         self.device = device
+        self.kinematic_root = robot.kinematic_root
         tracked = robot.tracked_bodies
         jname_to_idx = {n: i for i, n in enumerate(robot.joint_names)}
         # moving bodies in tree order (mujoco orders parents before children)
@@ -71,6 +72,7 @@ class Kinematics:
         self.evaluation_site_index = {name: i for i, name in enumerate(requested_sites)}
         self.evaluation_tip_indices = tuple(self.evaluation_site_index[name] for name in robot.evaluation_tip_sites)
         self.evaluation_keypoint_indices = tuple(self.evaluation_site_index[name] for name in robot.evaluation_keypoint_sites)
+        self.contact_site_indices = self.evaluation_tip_indices + self.evaluation_keypoint_indices[::2]
         # joint limits (in joint_names order)
         lo, hi = np.zeros(robot.num_joints), np.zeros(robot.num_joints)
         for j in range(m.njnt):
@@ -128,3 +130,17 @@ class Kinematics:
             [P[body] + mv3(Rs[body], self.evaluation_site_pos[i])
              for i, body in enumerate(self.evaluation_site_body)], -2
         )
+
+    def hand_contact_points(self, p, R, v, w, q, qd):
+        """World palm, five tips, five proximal sites, and velocities at palm/tips."""
+        if len(self.evaluation_tip_indices) != 5 or len(self.contact_site_indices) != 10:
+            raise ValueError("hand contact features require five fingertip and five proximal sites")
+        P, Rs, V, W = self._forward_all(p, R, v, w, q, qd)
+        points, velocities = [p], [v]
+        for j, site in enumerate(self.contact_site_indices):
+            body = self.evaluation_site_body[site]
+            offset = mv3(Rs[body], self.evaluation_site_pos[site])
+            points.append(P[body] + offset)
+            if j < 5:
+                velocities.append(V[body] + torch.cross(W[body], offset, dim=-1))
+        return torch.stack(points, dim=-2), torch.stack(velocities, dim=-2)

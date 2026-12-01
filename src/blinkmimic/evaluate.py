@@ -26,6 +26,9 @@ parser.add_argument("--run_dir", type=str, required=True)
 parser.add_argument("--watch", action="store_true")
 parser.add_argument("--ckpt", type=str, default=None, help="evaluate one checkpoint")
 parser.add_argument("--live_policy", action="store_true", help="load pi_live instead of the averaged pi in a full checkpoint")
+parser.add_argument("--zero_residual", action="store_true", help="run the zero-action reference policy without a checkpoint")
+parser.add_argument("--goal_frames", type=int, default=None, help="reference history length; training checkpoint has priority")
+parser.add_argument("--reward_profile", choices=["blinkmimic", "wuji_v1"], default="blinkmimic")
 parser.add_argument("--record", type=str, default=None, help="save trajectories (npz) for rendering")
 parser.add_argument("--motion_dir", type=str, default=None, help="defaults to the robot's motion directory")
 parser.add_argument("--human_command_dir", type=str, default=None,
@@ -63,6 +66,8 @@ parser.add_argument("--action_residual_scale", type=float, default=0.5)
 parser.add_argument("--action_residual_clip", type=float, default=0.6)
 parser.add_argument("--action_residual_ema", type=float, default=0.5)
 args = parser.parse_args()
+if args.zero_residual and (args.ckpt or args.watch or args.live_policy or args.action_mode != "dex_residual"):
+    parser.error("--zero_residual is a standalone dex_residual evaluation")
 
 # Frozen dynamic-object task-success thresholds. These are deliberately separate
 # from the original robot tracking termination and reward score.
@@ -88,7 +93,7 @@ import blinkmimic.networks as networks
 from blinkmimic.dr import XiLayout
 from blinkmimic.env import TACTILE_DIM, TrackingSim, make_sim, resolve_context_mjcfs, resolve_object_mjcfs
 from blinkmimic.kinematics import Kinematics
-from blinkmimic.mdp import MAX_STEP_REWARD, MDP, flashdex_object_error_features, flashdex_object_features
+from blinkmimic.mdp import MAX_STEP_REWARD, MDP, RewardCfg, flashdex_object_error_features, flashdex_object_features
 from blinkmimic.motion import MotionLib
 from blinkmimic.networks import Policy, policy_kwargs
 from blinkmimic.robot import RobotSpec, get_robot
@@ -134,6 +139,7 @@ context_mjcfs = resolve_context_mjcfs(args.context_manifest, motion.names)
 object_count = len(object_mjcfs) if object_mjcfs is not None else int(args.object_mjcf is not None)
 object_count += len(set(context_mjcfs.values()))
 mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), XiLayout(robot, dev).dim, robot.sensing,
+          cfg=RewardCfg(profile=args.reward_profile),
           include_root_position_error=robot.include_root_position_error, wrist_residual=args.wrist_residual)
 C = len(motion.names)
 N = C * args.repeats
@@ -141,8 +147,10 @@ clip_of = torch.arange(N, device=dev) % C
 
 
 @torch.no_grad()
-def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
-    a_ = ck["args"]
+def evaluate(env: TrackingSim, ck: dict | None, record: str | None = None) -> dict:
+    a_ = ck["args"] if ck is not None else {
+        "wrist_residual": args.wrist_residual, "causal_goal": True, "goal_frames": args.goal_frames or 5, "hist": 1,
+    }
     if bool(a_.get("wrist_residual", False)) != args.wrist_residual:
         raise ValueError("checkpoint and evaluation must use the same --wrist_residual setting")
     commands = motion.human_commands
@@ -157,6 +165,7 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
         if any(recorded[name] != digest for name, digest in commands.sha256.items() if name in recorded):
             raise ValueError("shared command cache differs from the one used by this checkpoint")
     motion.set_causal_goal(a_.get("causal_goal", False))
+    motion.legacy_goal = ck is not None and a_.get("reference_layout") != "past_frames_3d_v4"
     rotation_goal = bool(a_.get("pi_object_rotation_goal", False))
     if rotation_goal and not args.dynamic_object:
         raise ValueError("an object rotation goal requires free-object evaluation")
@@ -166,6 +175,8 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
         raise ValueError("object pose goals are only available to the privileged free-object Actor")
     motion.set_object_pose_goal(object_pose_goal)
     K, Hh = a_["goal_frames"], a_["hist"]
+    if args.goal_frames is not None and args.goal_frames != K:
+        raise ValueError("checkpoint and evaluation must use the same reference history length")
     tactile = bool(a_.get("tactile_gru", False))
     privileged_object = bool(a_.get("pi_object_state", False))
     privileged_error = bool(a_.get("pi_object_error", False))
@@ -174,18 +185,20 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
     tactile_hidden = int(a_.get("tactile_hidden", 128))
     networks.AMP_DTYPE = torch.bfloat16 if a_.get("amp", "none") == "bf16" else None
     widths = lambda key, default: tuple(int(x) for x in a_.get(key, default).split(","))  # noqa: E731
-    pi = Policy(mdp.obs_dim, env.goal_dim(K), mdp.action_dim, hist=Hh, enc_hidden=widths("enc_hidden", "2048,1024,512,256"),
-                dec_hidden=widths("dec_hidden", "2048,1024,512,256"),
-                context_dim=tactile_z_dim if tactile else 0,
-                context_input_dim=mdp.obs_dim + TACTILE_DIM if tactile else 0,
-                context_hidden=tactile_hidden, context_z_dim=tactile_z_dim,
-                context_target_dim=13, object_state_dim=13 if privileged_object else 0,
-                **policy_kwargs(a_, robot)).to(dev)  # fmt: skip
-    weights = "pi_live" if args.live_policy else "pi"
-    if weights not in ck:
-        raise ValueError(f"checkpoint does not contain {weights}")
-    pi.load_state_dict(ck[weights])
-    pi.eval()
+    pi, weights = None, "zero_residual"
+    if ck is not None:
+        pi = Policy(mdp.obs_dim, env.goal_dim(K), mdp.action_dim, hist=Hh,
+                    enc_hidden=widths("enc_hidden", "2048,1024,512,256"), dec_hidden=widths("dec_hidden", "2048,1024,512,256"),
+                    context_dim=tactile_z_dim if tactile else 0,
+                    context_input_dim=mdp.obs_dim + TACTILE_DIM if tactile else 0,
+                    context_hidden=tactile_hidden, context_z_dim=tactile_z_dim,
+                    context_target_dim=13, object_state_dim=13 if privileged_object else 0,
+                    **policy_kwargs(a_, robot)).to(dev)  # fmt: skip
+        weights = "pi_live" if args.live_policy else "pi"
+        if weights not in ck:
+            raise ValueError(f"checkpoint does not contain {weights}")
+        pi.load_state_dict(ck[weights])
+        pi.eval()
     ids = torch.arange(N, device=dev)
     env.done_eval[:] = False
     env.failed_eval[:] = False
@@ -275,19 +288,21 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
 
     while not bool(env.done_eval.all()):
         S = env.state()
-        o = env.observe()
-        hist = o.unsqueeze(1).repeat(1, Hh, 1) if hist is None else torch.cat((hist[:, 1:], o.unsqueeze(1)), 1)
-        if tactile:
-            touch = env.tactile_obs()
-            tactile_hist = touch.unsqueeze(1).repeat(1, Hh, 1) if tactile_hist is None else torch.cat((tactile_hist[:, 1:], touch.unsqueeze(1)), 1)
-            context = pi.encode_context(torch.cat((hist, tactile_hist), -1))[0]
+        if pi is None:
+            a = torch.zeros_like(env.a_prev)
         else:
+            o = env.observe()
+            hist = o.unsqueeze(1).repeat(1, Hh, 1) if hist is None else torch.cat((hist[:, 1:], o.unsqueeze(1)), 1)
             context = None
-        if privileged_object:
-            raw_obj = env.object_state()
-            obj = flashdex_object_error_features(S, raw_obj, env.f, motion) if privileged_error else flashdex_object_features(raw_obj)
-            object_hist = obj.unsqueeze(1).repeat(1, Hh, 1) if object_hist is None else torch.cat((object_hist[:, 1:], obj.unsqueeze(1)), 1)
-        a = pi(hist, env.command_goal(K), context=context, object_hist=object_hist)
+            if tactile:
+                touch = env.tactile_obs()
+                tactile_hist = touch.unsqueeze(1).repeat(1, Hh, 1) if tactile_hist is None else torch.cat((tactile_hist[:, 1:], touch.unsqueeze(1)), 1)
+                context = pi.encode_context(torch.cat((hist, tactile_hist), -1))[0]
+            if privileged_object:
+                raw_obj = env.object_state()
+                obj = flashdex_object_error_features(S, raw_obj, env.f, motion) if privileged_error else flashdex_object_features(raw_obj)
+                object_hist = obj.unsqueeze(1).repeat(1, Hh, 1) if object_hist is None else torch.cat((object_hist[:, 1:], obj.unsqueeze(1)), 1)
+            a = pi(hist, env.command_goal(K), context=context, object_hist=object_hist)
         alive = ~env.done_eval.clone()
         accumulate_metrics(env.f, alive, steps, S, save=bool(record))
         if record:
@@ -342,6 +357,8 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
     }
     res = {
         "policy_weights": weights,
+        "reward_profile": args.reward_profile,
+        "object_ref_velocity": args.object_ref_velocity,
         "success_criterion": args.success_criterion,
         "mt_grace_steps": args.mt_grace_steps,
         "norm_return": norm.mean().item(),
@@ -392,6 +409,10 @@ env = TrackingSim(sim_cfg, N, robot, motion, mdp, dev, eval_mode=True, randomize
                   action_mode=args.action_mode, residual_scale=args.action_residual_scale,
                   residual_clip=args.action_residual_clip, residual_ema=args.action_residual_ema,
                   context_mjcfs=context_mjcfs, human_command_anchor=args.human_command_anchor)
+if args.zero_residual:
+    res = evaluate(env, None, args.record)
+    print(json.dumps({k: v for k, v in res.items() if k != "per_clip"}, indent=1))
+    sys.exit(0)
 if args.ckpt:
     ck = torch.load(args.ckpt, map_location=dev)
     res = evaluate(env, ck, args.record)

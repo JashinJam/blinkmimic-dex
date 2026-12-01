@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING
 import mujoco
 import torch
 
-from .rotations import mat_to_6d, mv3, quat_to_mat, skew, so3_exp, yaw_mat
+from .rotations import mat_to_6d, mv3, quat_to_mat, skew, so3_exp
 
 if TYPE_CHECKING:
     from .dr import XiLayout
@@ -232,7 +232,7 @@ class ObsPipeline:
         rel = mat_to_6d(R_att.transpose(-1, -2) @ command_R)
         parts = (q - self.mdp.default_q - dq0, qd_obs, ang_vel, g_b, a_prev, rel)
         if self.mdp.include_root_position_error:
-            parts += (mv3(yaw_mat(R_att).transpose(-1, -2), command_p - p),)
+            parts += (mv3(self.mdp.wrist_basis_t(R_att), command_p - p),)
         return torch.cat(parts, -1)
 
     def observe(self, st: dict, raw: torch.Tensor, noise: bool, delay: bool) -> tuple[torch.Tensor, dict]:
