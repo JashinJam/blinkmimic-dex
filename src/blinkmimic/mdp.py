@@ -361,7 +361,7 @@ class MDP:
             alive = alive * torch.sigmoid((self.task_object_fail_m - e_obj_pos) / 0.02)
         return 1 - alive
 
-    def critic_features(self, S, f, xi, object_state: torch.Tensor | None = None) -> torch.Tensor:
+    def critic_features(self, S, f, xi, object_state: torch.Tensor | None = None, *, scene_ctx=None) -> torch.Tensor:
         """Critic input: invariant state, goal, sim context, and robot-vs-reference errors."""
         m = self.motion
         p, R, v, w, q, qd = S
@@ -378,4 +378,6 @@ class MDP:
         parts = (invariant_features(S), m.q[f] - q, e_body, e_root, rel, xi)
         if object_state is not None:
             parts += (object_state,)
+        if scene_ctx is not None:
+            parts += (scene_ctx,)
         return torch.cat(parts, -1)

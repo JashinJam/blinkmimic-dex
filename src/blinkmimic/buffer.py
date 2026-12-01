@@ -8,7 +8,8 @@ from .mdp import state_dim
 
 
 def fields(num_j: int, xi_dim: int, obs_dim: int | None = None, obs_state_dim: int | None = None,
-           object_state_dim: int = 0, tactile_dim: int = 0, action_dim: int | None = None) -> dict:
+           object_state_dim: int = 0, tactile_dim: int = 0, action_dim: int | None = None,
+           track_failures: bool = False) -> dict:
     action_dim = num_j if action_dim is None else action_dim
     out = {
         "s": (state_dim(num_j), torch.float32),
@@ -31,15 +32,17 @@ def fields(num_j: int, xi_dim: int, obs_dim: int | None = None, obs_state_dim: i
     if tactile_dim:
         out["tactile"] = (tactile_dim, torch.float32)
         out["tactile1"] = (tactile_dim, torch.float32)
+    if track_failures:
+        out["failure"] = ((), torch.bool)
     return out
 
 
 class ReplayBuffer:
     def __init__(self, T: int, N: int, device: str, num_j: int, xi_dim: int, obs_dim: int | None = None,
                  obs_state_dim: int | None = None, object_state_dim: int = 0, tactile_dim: int = 0,
-                 action_dim: int | None = None):  # fmt: skip
+                 action_dim: int | None = None, track_failures: bool = False):  # fmt: skip
         self.T, self.N, self.device = T, N, device
-        self.fields = fields(num_j, xi_dim, obs_dim, obs_state_dim, object_state_dim, tactile_dim, action_dim)
+        self.fields = fields(num_j, xi_dim, obs_dim, obs_state_dim, object_state_dim, tactile_dim, action_dim, track_failures)
         self.data = {}
         for k, (shape, dt) in self.fields.items():
             shp = (T, N) + ((shape,) if isinstance(shape, int) else shape)
@@ -91,10 +94,25 @@ class ReplayBuffer:
         size = self.size_t if self.size_t is not None else self.size
         return (ptr - size + age) % self.T
 
-    def sample_windows(self, B: int, k: int):
+    def failure_window_starts(self, k: int, horizon: int) -> torch.Tensor:
+        """Return (age, env) starts whose next boundary is a failure in the same episode."""
+        age = torch.arange(self.size, device=self.device).unsqueeze(1)
+        rows = self._row(age.squeeze(1))
+        cut, failure = self.data["cut"][rows], self.data["failure"][rows]
+        boundary = torch.where(cut, age, self.size).flip(0).cummin(0).values.flip(0)
+        distance = boundary - age
+        failed = failure.gather(0, boundary.clamp(max=self.size - 1)) & (boundary < self.size)
+        return (failed & (distance >= k - 1) & (distance <= horizon)).nonzero()
+
+    def sample_windows(self, B: int, k: int, *, failure_starts=None, failure_frac: float = 0.0):
         """k-step windows; returns dict of (B, k, ...) tensors and a validity mask (B, k)."""
         t0 = self._randint((self.size_t if self.size_t is not None else self.size) - k + 1, B)
         env = torch.randint(0, self.N, (B,), device=self.device)
+        if failure_starts is not None:
+            count = min(int(B * failure_frac), failure_starts.shape[0])
+            if count:
+                selection = torch.randint(failure_starts.shape[0], (count,), device=self.device)
+                t0[:count], env[:count] = failure_starts[selection].unbind(-1)
         ages = t0.unsqueeze(-1) + torch.arange(k, device=self.device)
         rows = self._row(ages)
         e = env.unsqueeze(-1).expand_as(rows)

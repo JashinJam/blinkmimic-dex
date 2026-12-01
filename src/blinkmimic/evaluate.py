@@ -25,6 +25,7 @@ parser.add_argument("--robot", type=str, default="g1", help="robot package under
 parser.add_argument("--run_dir", type=str, required=True)
 parser.add_argument("--watch", action="store_true")
 parser.add_argument("--ckpt", type=str, default=None, help="evaluate one checkpoint")
+parser.add_argument("--live_policy", action="store_true", help="load pi_live instead of the averaged pi in a full checkpoint")
 parser.add_argument("--record", type=str, default=None, help="save trajectories (npz) for rendering")
 parser.add_argument("--motion_dir", type=str, default=None, help="defaults to the robot's motion directory")
 parser.add_argument("--human_command_dir", type=str, default=None,
@@ -180,7 +181,10 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
                 context_hidden=tactile_hidden, context_z_dim=tactile_z_dim,
                 context_target_dim=13, object_state_dim=13 if privileged_object else 0,
                 **policy_kwargs(a_, robot)).to(dev)  # fmt: skip
-    pi.load_state_dict(ck["pi"])
+    weights = "pi_live" if args.live_policy else "pi"
+    if weights not in ck:
+        raise ValueError(f"checkpoint does not contain {weights}")
+    pi.load_state_dict(ck[weights])
     pi.eval()
     ids = torch.arange(N, device=dev)
     env.done_eval[:] = False
@@ -337,6 +341,7 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
         for i in range(C)
     }
     res = {
+        "policy_weights": weights,
         "success_criterion": args.success_criterion,
         "mt_grace_steps": args.mt_grace_steps,
         "norm_return": norm.mean().item(),

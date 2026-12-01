@@ -83,7 +83,8 @@ class WorldModel(nn.Module):
     def __init__(self, num_j: int, xi_dim: int, use_prev_action: bool = False, hidden=(2048, 2048, 2048),
                  contact_modes: bool = False, structured: bool = False, dt: float = 0.02,
                  object_state_dim: int = 0, object_rotation_geometry: bool = False,
-                 action_dim: int | None = None, kinematic_wrist: bool = False):  # fmt: skip
+                 action_dim: int | None = None, kinematic_wrist: bool = False,
+                 scene_ctx_dim: int = 0):  # fmt: skip
         """``contact_modes`` (InstantTrack): the last layer predicts the two feet's next-step ground contact
         and one increment head per contact mode (flight, left, right, double support); the increment is the
         mixture of the heads weighted by the predicted mode probabilities, so each head stays smooth within
@@ -100,10 +101,12 @@ class WorldModel(nn.Module):
         # the net predicts velocity increments plus small position corrections)
         self.structured, self.dt = structured, dt
         self.kinematic_wrist = kinematic_wrist
+        self.scene_ctx_dim = scene_ctx_dim
         self.robot_out_dim = 2 * num_j + (0 if kinematic_wrist else 12)
         self.out_dim = self.robot_out_dim + self.object_state_dim
         action_dim = num_j if action_dim is None else action_dim
         self.in_dim = inv_dim(num_j) + action_dim * (2 if use_prev_action else 1) + xi_dim + self.object_state_dim
+        self.in_dim += scene_ctx_dim + (10 if kinematic_wrist else 0)
         n_out = 4 * self.out_dim + 2 if contact_modes else self.out_dim
         self.net = mlp(self.in_dim, list(hidden), n_out, act=nn.SiLU, layer_norm=True)
         if self.object_rotation_geometry:
@@ -119,7 +122,7 @@ class WorldModel(nn.Module):
         # unless ``structured`` changes what the network outputs)
         self.inc_norm = RunningNorm(self.out_dim, eps=1e-4)
 
-    def inputs(self, S, a, a_prev, xi_n, object_state=None):
+    def inputs(self, S, a, a_prev, xi_n, object_state=None, *, reference_root=None, scene_ctx=None):
         if self.object_state_dim and object_state is None:
             raise ValueError("object state is required by this world model")
         if self.use_prev_action:
@@ -131,6 +134,19 @@ class WorldModel(nn.Module):
                 rotation = mat_to_6d(so3_exp(object_state[..., 3:6]))
                 object_state = torch.cat((object_state[..., :3], rotation, object_state[..., 6:]), -1)
             parts += (object_state,)
+        if self.kinematic_wrist:
+            if reference_root is None:
+                raise ValueError("kinematic wrist inputs require the next commanded wrist state")
+            p, R = S[:2]
+            p1, R1 = reference_root[:2]
+            Rt = R.transpose(-1, -2)
+            heading = yaw_mat(R)
+            sin_cos = torch.stack((heading[..., 1, 0], heading[..., 0, 0]), dim=-1)
+            parts += (p[..., :2], sin_cos, mv3(Rt, p1 - p), so3_log(mm3(Rt, R1)))
+        if self.scene_ctx_dim:
+            if scene_ctx is None or scene_ctx.shape[-1] != self.scene_ctx_dim:
+                raise ValueError("world model needs scene context at the configured width")
+            parts += (scene_ctx,)
         return torch.cat(parts, -1)
 
     def _object_difference(self, source, target):
@@ -204,16 +220,17 @@ class WorldModel(nn.Module):
             parts += (self._object_difference(object_state, object_state1),)
         return torch.cat(parts, dim=-1)
 
-    def step(self, S, a, a_prev, xi_n, object_state=None, *, reference_root=None):
-        return self.step_c(S, a, a_prev, xi_n, object_state, reference_root=reference_root)[0]
+    def step(self, S, a, a_prev, xi_n, object_state=None, *, reference_root=None, scene_ctx=None):
+        return self.step_c(S, a, a_prev, xi_n, object_state, reference_root=reference_root, scene_ctx=scene_ctx)[0]
 
-    def step_c(self, S, a, a_prev, xi_n, object_state=None, *, reference_root=None):
+    def step_c(self, S, a, a_prev, xi_n, object_state=None, *, reference_root=None, scene_ctx=None):
         """Next state and next-step foot-contact logits (B, 2), or None without ``contact_modes``."""
         if self.object_state_dim and object_state is None:
             raise ValueError("object state is required by this world model")
         if self.kinematic_wrist and reference_root is None:
             raise ValueError("the kinematic wrist state must be supplied by the caller")
-        y = run_mlp(self.net, self.in_norm(self.inputs(S, a, a_prev, xi_n, object_state)))
+        x = self.inputs(S, a, a_prev, xi_n, object_state, reference_root=reference_root, scene_ctx=scene_ctx)
+        y = run_mlp(self.net, self.in_norm(x))
         logits = None
         if self.contact_modes:
             logits = y[..., -2:]
@@ -413,9 +430,9 @@ class Critic(nn.Module):
     VALUE_MIN = -2.0
     VALUE_MAX = 12.0
 
-    def __init__(self, in_dim: int):
+    def __init__(self, in_dim: int, hidden=(256, 128)):
         super().__init__()
-        self.net = mlp(in_dim, [256, 128], 1)
+        self.net = mlp(in_dim, list(hidden), 1)
         self.norm = RunningNorm(in_dim)
 
     def forward(self, x):
