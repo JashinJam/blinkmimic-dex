@@ -57,7 +57,14 @@ def mat_to_quat(m: torch.Tensor) -> torch.Tensor:
         dim=-2,
     )
     idx = torch.stack((qw, qx, qy, qz), -1).argmax(-1)
-    q = torch.gather(cands, -2, idx[..., None, None].expand(idx.shape + (1, 4))).squeeze(-2)
+    if m.requires_grad and torch.is_grad_enabled():
+        # The gather backward uses a CUDA scatter indexed by argmax. Keep the
+        # same winning quaternion while using masked gradients for the candidates.
+        q0, q1, q2, q3 = cands.unbind(-2)
+        index = idx.unsqueeze(-1)
+        q = torch.where(index == 0, q0, torch.where(index == 1, q1, torch.where(index == 2, q2, q3)))
+    else:
+        q = torch.gather(cands, -2, idx[..., None, None].expand(idx.shape + (1, 4))).squeeze(-2)
     q = F.normalize(q, dim=-1)
     return q * torch.where(q[..., :1] < 0, -1.0, 1.0)
 
