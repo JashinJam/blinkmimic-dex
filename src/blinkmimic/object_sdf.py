@@ -15,7 +15,7 @@ from .rotations import mm3, mv3, so3_exp
 
 
 GRID_SIZE = 48
-PADDING = 0.12
+PADDING = 0.06
 HAND_OBJECT_DIM = 90
 PROBE_RADIUS = 1e-5
 
@@ -127,7 +127,7 @@ def _build(path):
 def _load_asset(path, cache_dir):
     path = Path(path)
     model = mujoco.MjModel.from_xml_path(str(path))
-    identity = hashlib.sha256(b"blinkmimic-sdf-v1|" + mujoco.__version__.encode() + path.read_bytes())
+    identity = hashlib.sha256(b"blinkmimic-sdf-v2|" + mujoco.__version__.encode() + path.read_bytes())
     for part in (model.mesh_vert, model.mesh_face, model.geom_type, model.geom_pos, model.geom_quat,
                  model.geom_size, model.body_pos, model.body_quat, model.body_mass, model.body_inertia):
         identity.update(part.tobytes())
@@ -150,34 +150,43 @@ class ObjectSDF(torch.nn.Module):
         cache_dir.mkdir(parents=True, exist_ok=True)
         assets = [_load_asset(path, cache_dir) for path in paths]
         self.num_objects = len(assets)
-        for key in ("grid", "lower", "upper", "props"):
+        for key in ("lower", "upper", "props"):
             self.register_buffer(key, torch.stack([asset[key] for asset in assets]).to(device))
+        grid = torch.stack([asset["grid"] for asset in assets])
+        padded = torch.cat((grid[:, :, :1], grid, grid[:, :, -1:]), dim=2)
+        packed_grid = padded.transpose(0, 1).reshape(1, 4, -1, GRID_SIZE, GRID_SIZE)
+        # Normalizing Z over the atlas amplifies FP32 coordinate roundoff.
+        # Keep interpolation precise, then return features in the input dtype.
+        self.register_buffer("packed_grid", packed_grid.to(device=device, dtype=torch.float64))
 
     def properties(self, obj_ids):
-        ids = torch.arange(self.num_objects, device=obj_ids.device)
-        weights = (obj_ids[..., None] == ids).to(self.props.dtype)
-        return weights @ self.props
+        return self.props[obj_ids]
 
     def query(self, obj_ids, pts_in_obj):
-        """Trilinear SDF and normals; select each static grid by a boolean mask."""
-        p = pts_in_obj.reshape(-1, pts_in_obj.shape[-2], 3)
+        """Trilinear SDF and normals from all object grids in one interpolation."""
+        p = pts_in_obj.reshape(-1, pts_in_obj.shape[-2], 3).to(self.packed_grid.dtype)
         ids = obj_ids.reshape(-1)
-        values = p.new_zeros((*p.shape[:-1], 4))
-        for i in range(self.num_objects):
-            lo, hi = self.lower[i], self.upper[i]
-            clamped = p.clamp(lo, hi)
-            coords = 2 * (clamped - lo) / (hi - lo) - 1
-            result = F.grid_sample(self.grid[i:i + 1], coords[None, :, :, None],
-                                   mode="bilinear", padding_mode="border", align_corners=True)
-            result = result[0, :, :, :, 0].permute(1, 2, 0)
-            outside = p - clamped
-            offset = torch.linalg.vector_norm(outside, dim=-1, keepdim=True)
-            normal = F.normalize(result[..., 1:], dim=-1, eps=1e-6)
-            normal = torch.where(offset > 0, F.normalize(normal * (p == clamped) + outside / offset.clamp_min(1e-8),
-                                                         dim=-1, eps=1e-6), normal)
-            feature = torch.cat((result[..., :1] + offset, normal), dim=-1)
-            values = values + feature * (ids == i)[:, None, None]
-        values = values.reshape(*pts_in_obj.shape[:-1], 4)
+        lo, hi = self.lower[ids, None].to(p.dtype), self.upper[ids, None].to(p.dtype)
+        clamped = p.clamp(lo, hi)
+        u = (clamped - lo) / (hi - lo)
+        xy = 2 * u[..., :2] - 1
+        uz = u[..., 2]
+        # grid_sample's border mode has zero coordinate gradient on the
+        # volume faces. The packed object boundaries are interior to the atlas.
+        uz = torch.where((uz == 0) | (uz == 1), uz.detach(), uz)
+        z_idx = ids[:, None].to(u.dtype) * (GRID_SIZE + 2) + 1 + uz * (GRID_SIZE - 1)
+        z = 2 * z_idx / (self.packed_grid.shape[2] - 1) - 1
+        coords = torch.cat((xy, z.unsqueeze(-1)), dim=-1)
+        result = F.grid_sample(self.packed_grid, coords[None, :, :, None],
+                               mode="bilinear", padding_mode="border", align_corners=True)
+        result = result[0, :, :, :, 0].permute(1, 2, 0)
+        outside = p - clamped
+        offset = torch.linalg.vector_norm(outside, dim=-1, keepdim=True)
+        normal = F.normalize(result[..., 1:], dim=-1, eps=1e-6)
+        normal = torch.where(offset > 0, F.normalize(normal * (p == clamped) + outside / offset.clamp_min(1e-8),
+                                                     dim=-1, eps=1e-6), normal)
+        values = torch.cat((result[..., :1] + offset, normal), dim=-1)
+        values = values.reshape(*pts_in_obj.shape[:-1], 4).to(pts_in_obj.dtype)
         return values[..., 0], values[..., 1:]
 
     def hand_features(self, kin, S, O, obj_ids):

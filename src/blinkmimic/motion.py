@@ -278,6 +278,10 @@ class MotionLib:
     def goal_dim(self, K: int) -> int:
         return K * (3 + 6 + 3 + 3 + 2 * self.q.shape[-1]) + 6 * self.object_rotation_goal
 
+    def next_frame(self, f: torch.Tensor) -> torch.Tensor:
+        """Advance by one frame without crossing the clip boundary."""
+        return torch.minimum(f + 1, self.clip_end[self.clip_id[f]])
+
     def future_frames(self, f: torch.Tensor, K: int) -> torch.Tensor:
         """Frames f+1..f+K clamped to the clip's last frame, shape (B, K)."""
         end = self.clip_end[self.clip_id[f]]

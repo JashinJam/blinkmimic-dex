@@ -1,7 +1,17 @@
 """Context and schedules used by training, independently of the deployed policy."""
 
+import os
+
 import torch
 from torch.nn.functional import one_hot
+
+
+def open_training_log(path, start_iteration, header):
+    stream = open(path, "a")
+    if start_iteration == 0 or os.fstat(stream.fileno()).st_size == 0:
+        stream.write(header + "\n")
+        stream.flush()
+    return stream
 
 
 def finger_pd_target(reference, executed_action):

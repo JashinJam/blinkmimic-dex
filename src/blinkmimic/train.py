@@ -288,7 +288,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from blinkmimic.actions import WRIST_DIM, fixed_wrist, wrist_residual, wrist_target
-from blinkmimic.buffer import ReplayBuffer
+from blinkmimic.buffer import ReplayBuffer, assert_frame_indices
 from blinkmimic.dr import XiLayout
 from blinkmimic.env import (
     PHYSICS_DT, TACTILE_DIM, TrackingSim, dex_raw_residual, make_sim, resolve_context_mjcfs, resolve_object_mjcfs,
@@ -306,7 +306,7 @@ from blinkmimic.mdp import flatten_state
 from blinkmimic.robot import get_robot
 from blinkmimic.sensing import ObsPipeline
 from blinkmimic.training_context import (
-    finger_pd_target, normalized_model_error, object_error_floor, rollout_horizon, scene_context_table,
+    finger_pd_target, normalized_model_error, object_error_floor, open_training_log, rollout_horizon, scene_context_table,
 )
 
 torch.backends.cuda.matmul.allow_tf32 = True
@@ -506,13 +506,14 @@ def _model_step(S, O, a, a_prev, xi_n, f, f1):
 
 
 def _wm_rollout(s, a, a_prev, xi, f, object_s=None):
+    assert_frame_indices(f, motion.num_frames, "world-model replay")
     S = unflatten_state(s[:, 0])
     preds = []
     O = object_s[:, 0] if OBJECT_STATE_DIM else None
     object_preds = []
     for j in range(args.wm_window):
         fj = f[:, j]
-        f1 = torch.minimum(fj + 1, motion.clip_end[motion.clip_id[fj]])
+        f1 = motion.next_frame(fj)
         step = model_step_c if hand_object_dim else _model_step
         S, O = step(S, O, a[:, j], a_prev[:, j], normalize_xi(xi[:, j]), fj, f1)
         if OBJECT_STATE_DIM:
@@ -557,7 +558,7 @@ def _imag_action(o_hist, g, a_prev, context, object_hist):
 
 def _imag_step(S, O, o_hist, a_prev, f, xi, xi_n, g, context=None, object_hist=None):
     a, logits = _imag_action(o_hist, g, a_prev, context, object_hist)
-    f1 = f + 1
+    f1 = motion.next_frame(f)
     S1, O1 = _model_step(S, O, a, a_prev, xi_n, f, f1)
     o1 = mdp.add_noise(mdp.obs(S1, a, xi, f1))
     o_hist = torch.cat((o_hist[:, 1:], o1.unsqueeze(1)), 1)
@@ -570,7 +571,7 @@ def _imag_step(S, O, o_hist, a_prev, f, xi, xi_n, g, context=None, object_hist=N
 def _imag_step_sensed(S, O, o_hist, a_prev, f, xi, xi_n, g, st, context=None, object_hist=None):
     """Imagination step with the robot's stateful signal chain (filters, delay) at the control rate."""
     a, logits = _imag_action(o_hist, g, a_prev, context, object_hist)
-    f1 = f + 1
+    f1 = motion.next_frame(f)
     S1, O1 = _model_step(S, O, a, a_prev, xi_n, f, f1)
     gyro, accel = pipe.imu_from_states(S, S1, CONTROL_DT) if robot.sensing.imu is not None else (None, None)
     st = pipe.filter_update(st, S1[5], gyro, accel, xi, CONTROL_DT, noise=True, ctrl_rate=True)
@@ -926,6 +927,7 @@ def _collect_core():
     a = pi(oh_new, g)
     a = torch.clamp(a + exploration_std * torch.randn_like(a), -20, 20)
     out = env.step_core(a)
+    assert_frame_indices(out["f"], motion.num_frames, "replay write")
     buffer.add_device(out)
     S0, S1 = unflatten_state(out["s"]), unflatten_state(out["s1"])
     wm_in, wm_out, wm_inc = (wm_norm_data_c if args.compile_more or hand_object_dim else _wm_norm_data)(
@@ -1033,12 +1035,13 @@ def collect(n_steps: int, stats: dict):
         a = pi(obs_hist, g, context=context, object_hist=object_hist)
         a = torch.clamp(a + exploration_std * torch.randn_like(a), -20, 20)
         out = env.step(a)
+        frames = out["f"]
+        assert_frame_indices(frames, motion.num_frames, "replay write")
         if args.reward_term_log:
             for name in REWARD_TERM_NAMES:
                 if name in out["terms"]:
                     stats[name].append(torch.nanmean(out["terms"][name]))
         if args.wm_failure_frac:
-            frames = out["f"]
             clip_end = motion.clip_end[motion.clip_id[frames]]
             out["failure"] = out["done"] & out["term"] & (frames + 1 < clip_end)
         buffer.add(out)
@@ -1287,15 +1290,14 @@ if buffer.size:
     print("Warmup normalizer counts | " + " ".join(
         f"{name}={int(norm.count)}" for name, norm in norms.items() if norm is not None), flush=True)
 log_path = os.path.join(args.log_dir, "train_log.csv")
-log_f = open(log_path, "a")
-if start_it == 0:
-    log_f.write("iteration,wall_h,sim_steps,wm_loss,wm_err8,pi_loss,v_loss,imag_rew,pi_gradnorm,imag_survival,sim_rew,ep_len,ep_ret_norm,term_frac,task_object_fail_frac,it_per_s,lr"
-                ",pi_lr,pi_mult,nonfinite" + (",tactile_aux_loss" if args.tactile_gru else "")
-                + (",finger_sat" if args.wrist_residual else "")
-                + ("," + ",".join(REWARD_TERM_NAMES) if args.reward_term_log else "")
-                + ",horizon,imag_gap" + (",wm_obj_mm" if OBJECT_STATE_DIM else "") + "\n")  # fmt: skip
-    log_f.flush()
-log_header = open(log_path).readline().strip().split(",")
+header = ("iteration,wall_h,sim_steps,wm_loss,wm_err8,pi_loss,v_loss,imag_rew,pi_gradnorm,imag_survival,sim_rew,ep_len,ep_ret_norm,term_frac,task_object_fail_frac,it_per_s,lr"
+          ",pi_lr,pi_mult,nonfinite" + (",tactile_aux_loss" if args.tactile_gru else "")
+          + (",finger_sat" if args.wrist_residual else "")
+          + ("," + ",".join(REWARD_TERM_NAMES) if args.reward_term_log else "")
+          + ",horizon,imag_gap" + (",wm_obj_mm" if OBJECT_STATE_DIM else ""))  # fmt: skip
+log_f = open_training_log(log_path, start_it, header)
+with open(log_path) as log_reader:
+    log_header = log_reader.readline().strip().split(",")
 LOG_EXTRA = "pi_lr" in log_header  # lr = base LR; pi_lr = policy LR (x pi_mult)
 # --ckpt_light: one background writer; a failed write is re-raised in the training loop (or at the end), at most 2 queued
 CKPT_POOL, CKPT_PENDING = (ThreadPoolExecutor(max_workers=1) if args.ckpt_light else None), []

@@ -47,7 +47,7 @@ class DexAlignmentTest(unittest.TestCase):
         ids = torch.tensor([0, 1], device="cuda")
         d, n = torch.compile(sdf.query, fullgraph=True)(ids, points)
         grad, = torch.autograd.grad(d.sum() + .01 * n.sum(), points)
-        self.assertEqual(sdf.grid.shape, (2, 4, 48, 48, 48))
+        self.assertEqual(sdf.packed_grid.shape, (1, 4, 100, 48, 48))
         self.assertTrue(all(torch.isfinite(t).all() for t in (d, n, grad)))
         self.assertLess(abs(d[0, 0].item()), .003)
         self.assertLess(d[0, 1].item(), 0)
@@ -55,7 +55,7 @@ class DexAlignmentTest(unittest.TestCase):
         self.assertAlmostEqual((d[0, 3] - d[0, 2]).item(), .1, places=6)
         self.assertAlmostEqual(grad[0, 3, 0].item(), 1.0, places=5)
         self.assertGreater(sdf.props[1, 0].item(), 0)
-        self.assertLess(sdf.grid[1, 0].min().item(), 0)
+        self.assertLess(sdf.packed_grid[:, 0, 51:99].min().item(), 0)
         print(f"SDF CUDA compiled: surface={d[0,0].item():.6g} m, inside={d[0,1].item():.6g} m, far gradient=1")
 
     def test_pd_target_and_shared_training_features(self):

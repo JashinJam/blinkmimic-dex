@@ -7,6 +7,11 @@ import torch
 from .mdp import state_dim
 
 
+def assert_frame_indices(frames: torch.Tensor, frame_count: int, source: str) -> None:
+    torch._assert_async(((frames >= 0) & (frames < frame_count)).all(),
+                        f"{source}: frame outside [0, {frame_count})")
+
+
 def fields(num_j: int, xi_dim: int, obs_dim: int | None = None, obs_state_dim: int | None = None,
            object_state_dim: int = 0, tactile_dim: int = 0, action_dim: int | None = None,
            track_failures: bool = False) -> dict:
@@ -96,6 +101,8 @@ class ReplayBuffer:
 
     def failure_window_starts(self, k: int, horizon: int) -> torch.Tensor:
         """Return (age, env) starts whose next boundary is a failure in the same episode."""
+        if self.size < k:
+            return torch.empty((0, 2), dtype=torch.long, device=self.device)
         age = torch.arange(self.size, device=self.device).unsqueeze(1)
         rows = self._row(age.squeeze(1))
         cut, failure = self.data["cut"][rows], self.data["failure"][rows]
