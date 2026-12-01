@@ -142,6 +142,22 @@ class WorldModel(nn.Module):
             delta = torch.cat((delta[..., :3], rotation, delta[..., 6:]), -1)
         return delta
 
+    @staticmethod
+    def rigid_object_in_next_wrist(S, reference_root, O):
+        """Express the same world pose and velocity in the commanded next wrist frame."""
+        p0, R0, v0, w0 = S[:4]
+        p1, R1, v1, w1 = reference_root
+        p, rot, v, w, active = O.split((3, 3, 3, 3, 1), dim=-1)
+        R1t = R1.transpose(-1, -2)
+        world_R = mm3(R0, so3_exp(rot))
+        return torch.cat((
+            mv3(R1t, (p0 - p1) + mv3(R0, p)),
+            so3_log(mm3(R1t, world_R)),
+            mv3(R1t, (v0 - v1) + mv3(R0, v)),
+            mv3(R1t, (w0 - w1) + mv3(R0, w)),
+            active,
+        ), dim=-1)
+
     # weight of the new velocity in the position drift: n semi-implicit substeps with a linearly changing
     # velocity give sum_k k/n / n = (n + 1) / (2 n); n = 4 substeps -> 0.625 (measured residual std of the
     # joint-position increment: 16 % with 0.5, 11 % with 0.625, 17 % with 1.0)
@@ -183,26 +199,20 @@ class WorldModel(nn.Module):
         if self.object_state_dim:
             if object_state is None or object_state1 is None:
                 raise ValueError("object state transition is required by this world model")
+            if self.kinematic_wrist:
+                object_state = self.rigid_object_in_next_wrist(S, S1[:4], object_state)
             parts += (self._object_difference(object_state, object_state1),)
         return torch.cat(parts, dim=-1)
 
     def step(self, S, a, a_prev, xi_n, object_state=None, *, reference_root=None):
-        if self.kinematic_wrist and reference_root is None:
-            raise ValueError("the kinematic wrist state must be supplied by the caller")
-        prediction, _ = self.step_c(S, a, a_prev, xi_n, object_state)
-        if reference_root is None:
-            return prediction
-        # For a kinematic wrist the simulator supplies the root, and the
-        # predicted object slot is trained in that commanded wrist frame.
-        if self.object_state_dim:
-            state, object_prediction = prediction
-            return reference_root + state[4:], object_prediction
-        return reference_root + prediction[4:]
+        return self.step_c(S, a, a_prev, xi_n, object_state, reference_root=reference_root)[0]
 
-    def step_c(self, S, a, a_prev, xi_n, object_state=None):
+    def step_c(self, S, a, a_prev, xi_n, object_state=None, *, reference_root=None):
         """Next state and next-step foot-contact logits (B, 2), or None without ``contact_modes``."""
         if self.object_state_dim and object_state is None:
             raise ValueError("object state is required by this world model")
+        if self.kinematic_wrist and reference_root is None:
+            raise ValueError("the kinematic wrist state must be supplied by the caller")
         y = run_mlp(self.net, self.in_norm(self.inputs(S, a, a_prev, xi_n, object_state)))
         logits = None
         if self.contact_modes:
@@ -214,6 +224,10 @@ class WorldModel(nn.Module):
         robot_d = d[..., : self.robot_out_dim]
         object_d = d[..., self.robot_out_dim :] if self.object_state_dim else None
         S1 = self.integrate(S, robot_d)
+        if reference_root is not None:
+            S1 = reference_root + S1[4:]
+        if self.kinematic_wrist and self.object_state_dim:
+            object_state = self.rigid_object_in_next_wrist(S, reference_root, object_state)
         object_state1 = object_state + object_d if self.object_state_dim else None
         if self.object_rotation_geometry:
             rotation = so3_log(mm3(so3_exp(object_state[..., 3:6]), so3_exp(object_d[..., 3:6])))

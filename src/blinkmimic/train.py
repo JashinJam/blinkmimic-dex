@@ -33,6 +33,8 @@ parser.add_argument("--lr", type=float, default=2e-4)
 parser.add_argument("--gamma", type=float, default=0.99)
 parser.add_argument("--lam", type=float, default=0.95)
 parser.add_argument("--action_noise", type=float, default=0.1)
+parser.add_argument("--wrist_action_noise", type=float, default=0.06,
+                    help="exploration logit standard deviation on the six wrist dimensions")
 parser.add_argument("--critic_epochs", type=int, default=5)
 parser.add_argument("--critic_minibatches", type=int, default=4)
 # ---- InstantTrack options (defaults reproduce SuperMimic) ----
@@ -69,6 +71,10 @@ parser.add_argument("--wm_opt", type=str, default="adam", choices=["adam", "muon
                     help="world-model optimizer: adam, or muon = Muon on the hidden weight matrices of the world-model MLP (same "
                          "scheme as --pi_opt muon), Adam elsewhere")
 parser.add_argument("--wm_only_iters", type=int, default=500, help="world-model-only iterations at the start")
+parser.add_argument("--critic_warmup_iters", type=int, default=0,
+                    help="update world model and critic for this many rounds before starting policy updates")
+parser.add_argument("--boot_grad_scale", type=float, default=1.0,
+                    help="scale the policy gradient through the value estimate, preserving its forward value")
 parser.add_argument("--bin_fix", action="store_true",
                     help="correct per-bin reset statistics when several episodes of one step share a bin (env.py _bin_ema)")
 parser.add_argument("--pi_lr_mult", type=float, default=1.0,
@@ -137,6 +143,7 @@ parser.add_argument("--cuda_graph", action="store_true",
                          "EMA) as CUDA graphs once the replay buffer is full, then replay them (needs --no_sync --fused_adam)")
 parser.add_argument("--lr_decay_iters", type=int, default=250_000)
 parser.add_argument("--ckpt_every", type=int, default=2000)
+parser.add_argument("--ckpt_first", type=int, default=None, help="first periodic checkpoint, defaults to --ckpt_every")
 parser.add_argument("--ckpt_light", action="store_true", help="periodic checkpoints hold only the deployed policy (what the evaluators read), are written by a background thread, and last.pt is written only at the end (checkpoint I/O off the training clock)")
 parser.add_argument("--ckpt_minutes", type=float, default=3.0, help="also checkpoint every n minutes of training wall-clock")
 parser.add_argument("--max_hours", type=float, default=None, help="stop after this much training wall-clock")
@@ -198,6 +205,13 @@ parser.add_argument("--amp", type=str, default="bf16", choices=["none", "bf16"],
 parser.add_argument("--nonfinite_reset", action="store_true",
                     help="treat a non-finite dynamic episode as a terminal failed reset after sanitizing its replay transition")
 args = parser.parse_args()
+if min(args.wm_only_iters, args.critic_warmup_iters, args.wrist_action_noise, args.action_noise) < 0:
+    parser.error("warmup lengths and action noise must be nonnegative")
+if not 0 <= args.boot_grad_scale <= 1:
+    parser.error("--boot_grad_scale must be in [0, 1]")
+if args.ckpt_every <= 0 or (args.ckpt_first is not None and args.ckpt_first <= 0):
+    parser.error("checkpoint iterations must be positive")
+args.wm_object_frame = "rigid_next_wrist" if args.wrist_residual else "current_wrist"
 
 if args.object_mjcf and args.object_mjcf_dir:
     raise ValueError("pass either --object_mjcf or --object_mjcf_dir, not both")
@@ -319,8 +333,6 @@ TACTILE_OBS_DIM = TACTILE_DIM if args.tactile_gru else 0
 if OBJECT_STATE_DIM:
     mdp.critic_extra += OBJECT_STATE_DIM
 CRITIC_IN = inv_dim(J) + mdp.critic_extra + GOAL_DIM
-if args.wrist_residual:
-    CRITIC_IN += mdp.action_dim
 
 widths = lambda s: tuple(int(x) for x in s.split(","))  # noqa: E731
 networks.RunningNorm.no_sync = args.no_sync
@@ -337,6 +349,9 @@ pi = Policy(mdp.obs_dim, GOAL_DIM, mdp.action_dim, hist=Hh, enc_hidden=widths(ar
             context_target_dim=OBJECT_STATE_DIM if OBJECT_STATE_DIM else 13,
             object_state_dim=13 if PI_OBJECT else 0,
             **policy_kwargs(vars(args), robot)).to(dev)
+if args.wrist_residual and args.critic_warmup_iters:
+    # Warmup establishes a zero-residual baseline under the configured collection noise.
+    nn.init.zeros_(pi.dec[-1].weight)
 critic = Critic(CRITIC_IN).to(dev)
 critic_target = copy.deepcopy(critic).requires_grad_(False)
 GRAPH = args.cuda_graph
@@ -389,6 +404,8 @@ if args.resume:
         raise ValueError("--resume requires the checkpoint's --wm_object_rotation_geometry setting")
     if ck.get("args", {}).get("wrist_residual", False) != args.wrist_residual:
         raise ValueError("--resume requires the checkpoint's --wrist_residual setting")
+    if args.wrist_residual and ck["args"].get("wm_object_frame") != args.wm_object_frame:
+        raise ValueError("--resume requires a checkpoint trained with next-wrist object increments")
     check_pruned(ck.get("args", {}), what=args.resume)
     wm.load_state_dict(ck["wm"]), pi.load_state_dict(ck.get("pi_live", ck["pi"])), critic.load_state_dict(ck["critic"])
     critic_target.load_state_dict(ck.get("critic_target", ck["critic"]))
@@ -460,19 +477,19 @@ def _wm_err(S_hat, O_hat, s1, O1, mask):
 
 
 def _imag_action(o_hist, g, a_prev, context, object_hist):
-    a = pi(o_hist, g, context=context, object_hist=object_hist)
+    logits = pi(o_hist, g, context=context, object_hist=object_hist)
     if args.wrist_residual:
-        wrist = wrist_residual(a[..., :WRIST_DIM], a_prev[..., :WRIST_DIM])
-        fingers = dex_raw_residual(a[..., WRIST_DIM:], args.action_residual_scale, args.action_residual_clip)
-        return torch.cat((wrist, fingers), dim=-1)
+        wrist = wrist_residual(logits[..., :WRIST_DIM], a_prev[..., :WRIST_DIM])
+        fingers = dex_raw_residual(logits[..., WRIST_DIM:], args.action_residual_scale, args.action_residual_clip)
+        return torch.cat((wrist, fingers), dim=-1), logits
     if args.action_mode == "dex_residual":
         # Replay trains the model on bounded radians. Policy outputs are logits.
-        a = dex_raw_residual(a, args.action_residual_scale, args.action_residual_clip)
-    return a
+        return dex_raw_residual(logits, args.action_residual_scale, args.action_residual_clip), logits
+    return logits, logits
 
 
 def _imag_step(S, O, o_hist, a_prev, f, xi, xi_n, g, context=None, object_hist=None):
-    a = _imag_action(o_hist, g, a_prev, context, object_hist)
+    a, logits = _imag_action(o_hist, g, a_prev, context, object_hist)
     f1 = f + 1
     S1, O1 = _model_step(S, O, a, a_prev, xi_n, f1)
     o1 = mdp.add_noise(mdp.obs(S1, a, xi, f1))
@@ -480,12 +497,12 @@ def _imag_step(S, O, o_hist, a_prev, f, xi, xi_n, g, context=None, object_hist=N
     if object_hist is not None:
         actor_obj = flashdex_object_error_features(S1, O1, f1, motion) if args.pi_object_error else flashdex_object_features(O1)
         object_hist = torch.cat((object_hist[:, 1:], actor_obj.unsqueeze(1)), 1)
-    return S1, O1, a, o_hist, f1, motion.goal(f1, K), object_hist
+    return S1, O1, a, o_hist, f1, motion.goal(f1, K), object_hist, logits
 
 
 def _imag_step_sensed(S, O, o_hist, a_prev, f, xi, xi_n, g, st, context=None, object_hist=None):
     """Imagination step with the robot's stateful signal chain (filters, delay) at the control rate."""
-    a = _imag_action(o_hist, g, a_prev, context, object_hist)
+    a, logits = _imag_action(o_hist, g, a_prev, context, object_hist)
     f1 = f + 1
     S1, O1 = _model_step(S, O, a, a_prev, xi_n, f1)
     gyro, accel = pipe.imu_from_states(S, S1, CONTROL_DT) if robot.sensing.imu is not None else (None, None)
@@ -495,7 +512,7 @@ def _imag_step_sensed(S, O, o_hist, a_prev, f, xi, xi_n, g, st, context=None, ob
     if object_hist is not None:
         actor_obj = flashdex_object_error_features(S1, O1, f1, motion) if args.pi_object_error else flashdex_object_features(O1)
         object_hist = torch.cat((object_hist[:, 1:], actor_obj.unsqueeze(1)), 1)
-    return S1, O1, a, o_hist, f1, motion.goal(f1, K), st, object_hist
+    return S1, O1, a, o_hist, f1, motion.goal(f1, K), st, object_hist, logits
 
 
 def _reward_term(S, O, f, a, a_prev):
@@ -521,11 +538,8 @@ def _wm_norm_data(S0, S1, a, a_prev, xi, O0=None, O1=None):
     return wm.inputs(S0, a, a_prev, normalize_xi(xi), O0), wm.targets(S0, S1, O0, O1), wm.increments(S0, S1, O0, O1)
 
 
-def _critic_input(S, O, f, xi_n, g, a_prev):
-    parts = (mdp.critic_features(S, f, xi_n, O), g)
-    if args.wrist_residual:
-        parts += (a_prev,)
-    return torch.cat(parts, dim=-1)
+def _critic_input(S, O, f, xi_n, g):
+    return torch.cat((mdp.critic_features(S, f, xi_n, O), g), dim=-1)
 
 
 wm_rollout = torch.compile(_wm_rollout)
@@ -642,7 +656,7 @@ class Graphed:
         return tuple(x.clone() for x in self.out)
 
 
-def policy_update():
+def policy_update(update_actor=True):
     s, h = sample_valid_starts(args.pi_batch)
     S = unflatten_state(s["s"])
     O = s["object_s"] if OBJECT_STATE_DIM else None
@@ -670,32 +684,81 @@ def policy_update():
     g0 = motion.goal(f, K)
     g = g0
     S0 = S
-    Ss, Os, As, Aps, Fs, Gs = [], [], [], [], [], []
+    Ss, Os, As, Aps, Fs, Gs, logits_energy = [], [], [], [], [], [], []
     for t in range(HZ):
         Aps.append(a_prev)
         if pipe.stateful:
-            S, O, a_prev, o_hist, f, g, st, object_hist = imag_step_sensed(
+            S, O, a_prev, o_hist, f, g, st, object_hist, logits = imag_step_sensed(
                 S, O, o_hist, a_prev, f, xi, xi_n, g, st, context, object_hist
             )
         else:
-            S, O, a_prev, o_hist, f, g, object_hist = imag_step(
+            S, O, a_prev, o_hist, f, g, object_hist, logits = imag_step(
                 S, O, o_hist, a_prev, f, xi, xi_n, g, context, object_hist
             )
         Ss.append(S), Os.append(O), As.append(a_prev), Fs.append(f), Gs.append(g)
+        if args.wrist_residual and update_actor:
+            logits_energy.append(logits.square().mean())
     flat = lambda xs: torch.stack(xs).flatten(0, 1)  # noqa: E731  (H*B, ...)
     S_all = tuple(flat([St[i] for St in Ss]) for i in range(6))
     O_all = flat(Os) if OBJECT_STATE_DIM else None
     f_all = flat(Fs)
-    r, d = reward_term(S_all, O_all, f_all, flat(As), flat(Aps))
+    executed = flat(As)
+    r, d = reward_term(S_all, O_all, f_all, executed, flat(Aps))
     r, d = r.view(HZ, B), d.view(HZ, B)
     v_boot = None
     if not args.no_value_bootstrap:
-        v_boot = critic_target.bootstrap((critic_input_c if args.compile_more else _critic_input)(S, O, f, xi_n, g, a_prev))
+        v_boot = critic_target.bootstrap((critic_input_c if args.compile_more else _critic_input)(S, O, f, xi_n, g))
+        v_boot = v_boot.detach() + args.boot_grad_scale * (v_boot - v_boot.detach())
     # --cuda_graph: survival products as a loop (cumprod's backward reads the host)
     J, c_t, c = actor_objective(r, d, v_boot, args.gamma, loop_cumprod=GRAPH)
     r_sum = (c_t * r).detach().sum(0)
     rews, dones = r.detach(), d.detach()
-    loss = -J.mean() + args.tactile_aux_weight * aux_loss
+    loss = J.new_zeros(())
+    gn = J.new_zeros(())
+    if update_actor:
+        loss = -J.mean() + args.tactile_aux_weight * aux_loss
+        if logits_energy:
+            loss = loss + 1e-3 * torch.stack(logits_energy).mean()
+        gn = _update_actor(loss)
+    set_requires_grad(wm, True)
+    finger_sat = (executed.detach()[..., WRIST_DIM:].abs() > 0.45).float().mean() if args.wrist_residual else J.new_zeros(())
+    # ---------------- critic: GAE(lambda) targets over the imagined transitions ----------------
+    v_loss = torch.zeros(())
+    with torch.no_grad():
+        S_c = tuple(torch.cat((S0[i].unsqueeze(0), torch.stack([St[i].detach() for St in Ss])), 0).flatten(0, 1) for i in range(6))
+        O_c = torch.cat((s["object_s"].unsqueeze(0), torch.stack(Os).detach()), 0).flatten(0, 1) if OBJECT_STATE_DIM else None
+        f_c = torch.cat((s["f"].unsqueeze(0), torch.stack(Fs)), 0).flatten()
+        g_c = torch.cat((g0.unsqueeze(0), torch.stack(Gs)), 0).flatten(0, 1)
+        xi_c = xi_n.unsqueeze(0).expand(HZ + 1, -1, -1).flatten(0, 1)
+        X = critic_input_c(S_c, O_c, f_c, xi_c, g_c).view(HZ + 1, B, -1)
+    critic.norm.update(X[0])
+    critic_target.norm.load_state_dict(critic.norm.state_dict())
+    with torch.no_grad():
+        target_fn = gae_targets_c if args.fused_adam else _gae_targets
+        if args.no_value_bootstrap:
+            # A zero tail and lambda=1 give the discounted finite-window return.
+            tail_values = torch.zeros_like(X[..., 0])
+            targets = target_fn(tail_values, rews, dones, 1.0)
+        else:
+            targets = target_fn(critic_target.bootstrap(X), rews, dones, args.lam)
+    Xf, Yf = X[:-1].reshape(-1, X.shape[-1]), targets.reshape(-1)
+    n = Xf.shape[0]
+    mb = n // args.critic_minibatches
+    for _ in range(args.critic_epochs):
+        perm = torch.randperm(n, device=dev)
+        for i in range(args.critic_minibatches):
+            idx = perm[i * mb : (i + 1) * mb]
+            v_loss = (critic_loss_c if args.fused_adam else _critic_loss)(Xf[idx], Yf[idx])
+            opt_v.zero_grad(set_to_none=True)
+            v_loss.backward()
+            nn.utils.clip_grad_norm_(critic.parameters(), 1.0)
+            opt_v.step()
+            critic_target.update_target(critic)
+    return (loss.detach(), v_loss.detach(), (r_sum / HZ / 0.1).mean(), gn.detach(),
+            c.mean().detach(), aux_loss.detach(), finger_sat)
+
+
+def _update_actor(loss):
     opt_pi.zero_grad(set_to_none=True)
     loss.backward()
     gn = nn.utils.clip_grad_norm_(pi.parameters(), 1.0)
@@ -722,46 +785,14 @@ def policy_update():
             opt_pi.step(ok=finite)
     elif torch.isfinite(gn):
         opt_pi.step()
+    else:
+        NONFINITE.add_(1)
     if pi_avg is not None:
         if GRAPH and int(pi_avg.n_averaged) > 0:
             ema_update()
         else:
             pi_avg.update_parameters(pi)
-    set_requires_grad(wm, True)
-    # ---------------- critic: GAE(lambda) targets over the imagined transitions ----------------
-    v_loss = torch.zeros(())
-    with torch.no_grad():
-        S_c = tuple(torch.cat((S0[i].unsqueeze(0), torch.stack([St[i].detach() for St in Ss])), 0).flatten(0, 1) for i in range(6))
-        O_c = torch.cat((s["object_s"].unsqueeze(0), torch.stack(Os).detach()), 0).flatten(0, 1) if OBJECT_STATE_DIM else None
-        f_c = torch.cat((s["f"].unsqueeze(0), torch.stack(Fs)), 0).flatten()
-        g_c = torch.cat((g0.unsqueeze(0), torch.stack(Gs)), 0).flatten(0, 1)
-        xi_c = xi_n.unsqueeze(0).expand(HZ + 1, -1, -1).flatten(0, 1)
-        a_c = torch.cat((s["a_prev"].unsqueeze(0), torch.stack(As).detach()), 0).flatten(0, 1) if args.wrist_residual else None
-        X = critic_input_c(S_c, O_c, f_c, xi_c, g_c, a_c).view(HZ + 1, B, -1)
-    critic.norm.update(X[0])
-    critic_target.norm.load_state_dict(critic.norm.state_dict())
-    with torch.no_grad():
-        target_fn = gae_targets_c if args.fused_adam else _gae_targets
-        if args.no_value_bootstrap:
-            # A zero tail and lambda=1 give the discounted finite-window return.
-            tail_values = torch.zeros_like(X[..., 0])
-            targets = target_fn(tail_values, rews, dones, 1.0)
-        else:
-            targets = target_fn(critic_target.bootstrap(X), rews, dones, args.lam)
-    Xf, Yf = X[:-1].reshape(-1, X.shape[-1]), targets.reshape(-1)
-    n = Xf.shape[0]
-    mb = n // args.critic_minibatches
-    for _ in range(args.critic_epochs):
-        perm = torch.randperm(n, device=dev)
-        for i in range(args.critic_minibatches):
-            idx = perm[i * mb : (i + 1) * mb]
-            v_loss = (critic_loss_c if args.fused_adam else _critic_loss)(Xf[idx], Yf[idx])
-            opt_v.zero_grad(set_to_none=True)
-            v_loss.backward()
-            nn.utils.clip_grad_norm_(critic.parameters(), 1.0)
-            opt_v.step()
-            critic_target.update_target(critic)
-    return loss.detach(), v_loss.detach(), (r_sum / HZ / 0.1).mean(), gn.detach(), c.mean().detach(), aux_loss.detach()
+    return gn
 
 
 # ------------------------------------------------------------------------------------------------
@@ -799,6 +830,9 @@ object_hist = torch.zeros(args.num_envs, Hh, 13, device=dev) if PI_OBJECT else N
 
 
 CG = {"calls": 0}  # --collect_graph: static tensors and the graph
+exploration_std = torch.full((mdp.action_dim,), args.action_noise, device=dev)
+if args.wrist_residual:
+    exploration_std[:WRIST_DIM] = args.wrist_action_noise
 
 
 @torch.no_grad()
@@ -812,7 +846,7 @@ def _collect_core():
     pi.obs_norm.update(o)
     pi.goal_norm.update(g)
     a = pi(oh_new, g)
-    a = torch.clamp(a + args.action_noise * torch.randn_like(a), -20, 20)
+    a = torch.clamp(a + exploration_std * torch.randn_like(a), -20, 20)
     out = env.step_core(a)
     buffer.add_device(out)
     S0, S1 = unflatten_state(out["s"]), unflatten_state(out["s1"])
@@ -919,7 +953,7 @@ def collect(n_steps: int, stats: dict):
         pi.goal_norm.update(g)
         context = pi.encode_context(torch.cat((obs_hist, tactile_hist), -1))[0] if args.tactile_gru else None
         a = pi(obs_hist, g, context=context, object_hist=object_hist)
-        a = torch.clamp(a + args.action_noise * torch.randn_like(a), -20, 20)
+        a = torch.clamp(a + exploration_std * torch.randn_like(a), -20, 20)
         out = env.step(a)
         if args.reward_term_log:
             for name in REWARD_TERM_NAMES:
@@ -1164,7 +1198,7 @@ if buffer.size:
         start, _ = buffer.sample_starts(args.pi_batch, 1)
         f = start["f"]
         X0 = _critic_input(unflatten_state(start["s"]), start.get("object_s"), f,
-                           normalize_xi(start["xi"]), motion.goal(f, K), start["a_prev"])
+                           normalize_xi(start["xi"]), motion.goal(f, K))
         critic.norm.update(X0)
         critic_target.norm.load_state_dict(critic.norm.state_dict())
     norms = {"obs": pi.obs_norm, "goal": pi.goal_norm, "object": pi.object_norm, "critic": critic.norm}
@@ -1175,9 +1209,11 @@ log_f = open(log_path, "a")
 if start_it == 0:
     log_f.write("iteration,wall_h,sim_steps,wm_loss,wm_err8,pi_loss,v_loss,imag_rew,pi_gradnorm,imag_survival,sim_rew,ep_len,ep_ret_norm,term_frac,task_object_fail_frac,it_per_s,lr"
                 ",pi_lr,pi_mult,nonfinite" + (",tactile_aux_loss" if args.tactile_gru else "")
+                + (",finger_sat" if args.wrist_residual else "")
                 + ("," + ",".join(REWARD_TERM_NAMES) if args.reward_term_log else "") + "\n")  # fmt: skip
     log_f.flush()
-LOG_EXTRA = "pi_lr" in open(log_path).readline()  # lr = base LR; pi_lr = policy LR (x pi_mult)
+log_header = open(log_path).readline().strip().split(",")
+LOG_EXTRA = "pi_lr" in log_header  # lr = base LR; pi_lr = policy LR (x pi_mult)
 # --ckpt_light: one background writer; a failed write is re-raised in the training loop (or at the end), at most 2 queued
 CKPT_POOL, CKPT_PENDING = (ThreadPoolExecutor(max_workers=1) if args.ckpt_light else None), []
 
@@ -1196,9 +1232,9 @@ t_start = time.time() - wall_offset
 next_ckpt_s = wall_offset + args.ckpt_minutes * 60
 t_log = time.time()
 step_acc = 0.0
-agg = {"wm": [], "wm8": [], "pi": [], "v": [], "ir": [], "gn": [], "surv": [], "aux": []}
-# first iteration with a policy update (after --wm_only_iters); a resumed run is past it
-POLICY_START = args.wm_only_iters if (start_it > 0 or args.wm_only_iters == 0) else None
+agg = {"wm": [], "wm8": [], "pi": [], "v": [], "ir": [], "gn": [], "surv": [], "aux": [], "sat": []}
+policy_start = args.wm_only_iters + args.critic_warmup_iters
+ckpt_first = args.ckpt_first if args.ckpt_first is not None else args.ckpt_every
 DECAY_AT = [None]  # --lr_decay_ret: iteration of the trigger
 if RESUME_CTRL is not None:
     DECAY_AT[0] = RESUME_CTRL["decay_at"]
@@ -1236,16 +1272,20 @@ for it in range(start_it, args.iterations):
     for _ in range(args.wm_batches):
         l, e8 = wm_update_g()
     agg["wm"].append(l), agg["wm8"].append(e8)
-    if POLICY_START is None and it + 1 >= args.wm_only_iters:
-        POLICY_START = args.wm_only_iters
-        print(f"policy updates start at iteration {POLICY_START}", flush=True)
-        open(os.path.join(args.log_dir, "policy_start.txt"), "w").write(f"{POLICY_START}\n")
-    if POLICY_START is not None and it >= POLICY_START:
+    if it == args.wm_only_iters and args.critic_warmup_iters:
+        print(f"critic-only warmup starts at iteration {it + 1}", flush=True)
+    if it == policy_start:
+        print(f"policy updates start at iteration {it + 1}", flush=True)
+        open(os.path.join(args.log_dir, "policy_start.txt"), "w").write(f"{it + 1}\n")
+    if it >= args.wm_only_iters:
+        update_actor = it >= policy_start
         n_avg0 = int(pi_avg.n_averaged) if pi_avg is not None else 0
-        pl, vl, ir, gn, surv, aux = policy_update_g()
-        if GRAPH and pi_avg is not None and int(pi_avg.n_averaged) == n_avg0:
+        result = policy_update_g() if update_actor else policy_update(update_actor=False)
+        pl, vl, ir, gn, surv, aux, sat = result
+        if update_actor and GRAPH and pi_avg is not None and int(pi_avg.n_averaged) == n_avg0:
             pi_avg.n_averaged += 1  # ema_update (and a graph replay) does not advance the host-side counter
         agg["pi"].append(pl), agg["v"].append(vl), agg["ir"].append(ir), agg["gn"].append(gn), agg["surv"].append(surv), agg["aux"].append(aux)
+        agg["sat"].append(sat)
     if (it + 1) % args.log_every == 0:
         mean = lambda x: float(sum(float(v) for v in x) / max(len(x), 1))  # noqa: E731
         mean_nn = lambda x: mean([v for v in (float(v) for v in x) if v == v])  # noqa: E731  (--reset_masked: NaN = no end)
@@ -1260,6 +1300,8 @@ for it in range(start_it, args.iterations):
         extra = [lr * pi_mult, float(pi_mult), int(NONFINITE)] if LOG_EXTRA else []
         if args.tactile_gru:
             extra.append(mean(agg["aux"]))
+        if "finger_sat" in log_header:
+            extra.append(mean(agg["sat"]))
         if args.reward_term_log:
             extra.extend(mean(stats[name]) for name in REWARD_TERM_NAMES)
         log_f.write(",".join(f"{x:.6g}" if isinstance(x, float) else str(x) for x in row + extra) + "\n")
@@ -1281,7 +1323,8 @@ for it in range(start_it, args.iterations):
     if timed:
         next_ckpt_s += args.ckpt_minutes * 60
     final_ck = it + 1 == args.iterations or out_of_time or stop_requested
-    if args.ckpt_light and not final_ck and ((it + 1) % args.ckpt_every == 0 or timed):
+    scheduled = it + 1 >= ckpt_first and (it + 1 - ckpt_first) % args.ckpt_every == 0
+    if args.ckpt_light and not final_ck and (scheduled or timed):
         sd = pi_avg.module.state_dict() if pi_avg is not None else pi.state_dict()
         small = {"pi": {k: v.detach().to("cpu", copy=True) for k, v in sd.items()}, "iteration": it + 1,
                  "wall_time": time.time() - t_start, "sim_steps": sim_steps, "args": vars(args),
@@ -1289,7 +1332,7 @@ for it in range(start_it, args.iterations):
         path = os.path.join(args.log_dir, f"ckpt_{it + 1:06d}.pt")
         ckpt_wait()
         CKPT_PENDING.append(CKPT_POOL.submit(_save_atomic, small, path))
-    elif (it + 1) % args.ckpt_every == 0 or timed or final_ck:
+    elif scheduled or timed or final_ck:
         ck = {"wm": wm.state_dict(), "pi": pi_avg.module.state_dict() if pi_avg is not None else pi.state_dict(), "pi_live": pi.state_dict(), "critic": critic.state_dict(),
               "critic_target": critic_target.state_dict(), "opt_wm": opt_wm.state_dict(),
               "opt_pi": opt_pi.state_dict(), "opt_v": opt_v.state_dict(), "iteration": it + 1,
