@@ -10,6 +10,7 @@ from dataclasses import dataclass
 
 import torch
 
+from .actions import WRIST_DIM, normalize_wrist_delta
 from .kinematics import Kinematics
 from .motion import CONTROL_DT, MotionLib
 from .rotations import mat_to_6d, mm3, mv3, quat_to_mat, mat_to_quat, rot_angle_sq, so3_exp, so3_log, yaw_mat
@@ -20,13 +21,15 @@ def state_dim(J: int) -> int:
     return 3 + 4 + 3 + 3 + J + J
 
 
-def obs_dim(J: int, include_root_position_error: bool = False) -> int:
-    return J + J + 3 + 3 + J + 6 + (3 if include_root_position_error else 0)
+def obs_dim(J: int, include_root_position_error: bool = False, action_dim: int | None = None) -> int:
+    A = J if action_dim is None else action_dim
+    return J + J + 3 + 3 + A + 6 + (3 if include_root_position_error else 0)
 
 
-def obs_scale(J: int, include_root_position_error: bool = False) -> torch.Tensor:
+def obs_scale(J: int, include_root_position_error: bool = False, action_dim: int | None = None) -> torch.Tensor:
     # normalization of the obs before the policy (qd and angular velocity are large)
-    parts = (torch.ones(J), torch.full((J,), 0.1), torch.full((3,), 0.25), torch.ones(3), torch.ones(J), torch.ones(6))
+    A = J if action_dim is None else action_dim
+    parts = (torch.ones(J), torch.full((J,), 0.1), torch.full((3,), 0.25), torch.ones(3), torch.ones(A), torch.ones(6))
     if include_root_position_error:
         parts += (torch.ones(3),)
     return torch.cat(parts)
@@ -141,19 +144,23 @@ def inv_dim(J: int) -> int:
 class MDP:
     def __init__(self, kin: Kinematics, motion: MotionLib, default_q: torch.Tensor, xi_dim: int,
                  sensing: SensingCfg = SensingCfg(), cfg: RewardCfg = RewardCfg(),
-                 include_root_position_error: bool = False):  # fmt: skip
+                 include_root_position_error: bool = False,
+                 task_object_fail_m: float | None = None, wrist_residual: bool = False):  # fmt: skip
         self.kin, self.motion, self.cfg = kin, motion, cfg
+        self.task_object_fail_m = task_object_fail_m
         self.default_q = default_q
         mid, half = (kin.q_lo + kin.q_hi) / 2, (kin.q_hi - kin.q_lo) / 2
         self.soft_lo, self.soft_hi = mid - half * cfg.soft_limit_factor, mid + half * cfg.soft_limit_factor
         dev = default_q.device
         J = default_q.shape[0]
         self.num_j = J
+        self.wrist_residual = wrist_residual
+        self.action_dim = J + WRIST_DIM if wrist_residual else J
         self.include_root_position_error = include_root_position_error
-        self.obs_dim, self.xi_dim = obs_dim(J, include_root_position_error), xi_dim
+        self.obs_dim, self.xi_dim = obs_dim(J, include_root_position_error, self.action_dim), xi_dim
         self.critic_extra = J + len(kin.tracked_idx) * 3 + 3 + 6 + self.xi_dim
-        self.obs_noise = obs_noise(sensing, J, include_root_position_error).to(dev)
-        self.obs_scale = obs_scale(J, include_root_position_error).to(dev)
+        self.obs_noise = obs_noise(sensing, J, include_root_position_error, self.action_dim).to(dev)
+        self.obs_scale = obs_scale(J, include_root_position_error, self.action_dim).to(dev)
         # InstantTrack contact reward (training only): tracked-body indices of the feet, set by the trainer
         self.feet: list[int] = []
 
@@ -207,7 +214,10 @@ class MDP:
         )
         if c.object_pose_mix:
             r_track = r_track * (1.0 - c.object_pose_mix)
-        r_rate = ((a - a_prev) ** 2).sum(-1)
+        action_delta = a - a_prev
+        if self.wrist_residual:
+            action_delta = normalize_wrist_delta(action_delta)
+        r_rate = action_delta.square().sum(-1)
         r_lim = (torch.relu(q - self.soft_hi) + torch.relu(self.soft_lo - q)).sum(-1)
         if c.profile == "wuji_v1":
             if m.object_p is None or m.object_R is None:
@@ -224,8 +234,10 @@ class MDP:
                 cur_obj_p, cur_obj_R = m.object_p[f], m.object_R[f]
             e_obj_pos = ((cur_obj_p - m.object_p[f]) ** 2).sum(-1)
             e_obj_rot = rot_angle_sq(cur_obj_R, m.object_R[f])
+            pos_scale_sq = c.wuji_object_pos_std**2
+            r_obj_pos = 0.7 * torch.exp(-e_obj_pos / pos_scale_sq) + 0.3 * torch.exp(-e_obj_pos / (25 * pos_scale_sq))
             r_obj_pose = 0.5 * (
-                torch.exp(-e_obj_pos / c.wuji_object_pos_std**2)
+                r_obj_pos
                 + torch.exp(-e_obj_rot / c.wuji_object_rot_std**2)
             )
 
@@ -245,7 +257,7 @@ class MDP:
             # used by the BlinkMimic reward, with the 8 cm keypoint scale used by MT.
             e_hand_track = ((ref_bp[..., 1:, :] - bp[..., 1:, :]) ** 2).sum(-1).mean(-1)
             r_hand_track = torch.exp(-e_hand_track / c.wuji_hand_tracking_std**2)
-            r_smooth = ((a - a_prev) ** 2).mean(-1)
+            r_smooth = action_delta.square().mean(-1)
             r = (
                 c.wuji_object_pose_weight * r_obj_pose
                 + c.wuji_hand_object_weight * r_hand_object
@@ -335,13 +347,18 @@ class MDP:
         e_tilt = (rR[..., 2, 2] - R[..., 2, 2]).abs()
         return (e_z > self.cfg.term_height) | (e_tilt > self.cfg.term_tilt)
 
-    def soft_termination(self, S, f, tz: float = 0.02, tt: float = 0.04) -> torch.Tensor:
+    def soft_termination(self, S, f, tz: float = 0.02, tt: float = 0.04,
+                         *, object_state: torch.Tensor | None = None) -> torch.Tensor:
         """Differentiable termination probability for imagined rollouts."""
         p, R = S[0], S[1]
         rp, rR = self.motion.root_p[f], self.motion.root_R[f]
         e_z = (rp[..., 2] - p[..., 2]).abs()
         e_tilt = (rR[..., 2, 2] - R[..., 2, 2]).abs()
         alive = (1 - torch.sigmoid((e_z - self.cfg.term_height) / tz)) * (1 - torch.sigmoid((e_tilt - self.cfg.term_tilt) / tt))
+        if object_state is not None and self.task_object_fail_m is not None and self.motion.object_p is not None:
+            obj_p = p + mv3(R, object_state[..., :3])
+            e_obj_pos = torch.linalg.vector_norm(obj_p - self.motion.object_p[f], dim=-1)
+            alive = alive * torch.sigmoid((self.task_object_fail_m - e_obj_pos) / 0.02)
         return 1 - alive
 
     def critic_features(self, S, f, xi, object_state: torch.Tensor | None = None) -> torch.Tensor:

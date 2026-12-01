@@ -52,8 +52,12 @@ parser.add_argument("--mt_grace_steps", type=int, default=15,
                     help="steps skipped before strict metrics and early object failure are accumulated")
 parser.add_argument("--object_early_fail_m", type=float, default=0.20,
                     help="object translation error that records an early task failure")
+parser.add_argument("--no_object_early_fail", action="store_true",
+                    help="judge the complete clip using its mean errors without an early object failure")
 parser.add_argument("--action_mode", type=str, default="legacy", choices=["legacy", "dex_residual"],
                     help="must match the checkpoint's action parameterization")
+parser.add_argument("--wrist_residual", action="store_true",
+                    help="use the checkpoint's 28-dimensional wrist-first residual action")
 parser.add_argument("--action_residual_scale", type=float, default=0.5)
 parser.add_argument("--action_residual_clip", type=float, default=0.6)
 parser.add_argument("--action_residual_ema", type=float, default=0.5)
@@ -129,7 +133,7 @@ context_mjcfs = resolve_context_mjcfs(args.context_manifest, motion.names)
 object_count = len(object_mjcfs) if object_mjcfs is not None else int(args.object_mjcf is not None)
 object_count += len(set(context_mjcfs.values()))
 mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), XiLayout(robot, dev).dim, robot.sensing,
-          include_root_position_error=robot.include_root_position_error)
+          include_root_position_error=robot.include_root_position_error, wrist_residual=args.wrist_residual)
 C = len(motion.names)
 N = C * args.repeats
 clip_of = torch.arange(N, device=dev) % C
@@ -138,6 +142,8 @@ clip_of = torch.arange(N, device=dev) % C
 @torch.no_grad()
 def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
     a_ = ck["args"]
+    if bool(a_.get("wrist_residual", False)) != args.wrist_residual:
+        raise ValueError("checkpoint and evaluation must use the same --wrist_residual setting")
     commands = motion.human_commands
     if a_.get("human_command_sha256") and commands is None:
         raise ValueError("this checkpoint requires --human_command_dir")
@@ -167,7 +173,7 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
     tactile_hidden = int(a_.get("tactile_hidden", 128))
     networks.AMP_DTYPE = torch.bfloat16 if a_.get("amp", "none") == "bf16" else None
     widths = lambda key, default: tuple(int(x) for x in a_.get(key, default).split(","))  # noqa: E731
-    pi = Policy(mdp.obs_dim, env.goal_dim(K), robot.num_joints, hist=Hh, enc_hidden=widths("enc_hidden", "2048,1024,512,256"),
+    pi = Policy(mdp.obs_dim, env.goal_dim(K), mdp.action_dim, hist=Hh, enc_hidden=widths("enc_hidden", "2048,1024,512,256"),
                 dec_hidden=widths("dec_hidden", "2048,1024,512,256"),
                 context_dim=tactile_z_dim if tactile else 0,
                 context_input_dim=mdp.obs_dim + TACTILE_DIM if tactile else 0,
@@ -239,11 +245,12 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
             rot_error = 2.0 * torch.acos(quat_dot)
             object_max_pos.copy_(torch.maximum(object_max_pos, torch.where(alive, pos_error, 0.0)))
             object_max_rot.copy_(torch.maximum(object_max_rot, torch.where(alive, rot_error, 0.0)))
-            early = valid & (pos_error > args.object_early_fail_m)
-            first_object_early_step.copy_(torch.where(
-                (first_object_early_step < 0) & early, step_index.long(), first_object_early_step
-            ))
-            object_early_failed.logical_or_(early)
+            if not args.no_object_early_fail:
+                early = valid & (pos_error > args.object_early_fail_m)
+                first_object_early_step.copy_(torch.where(
+                    (first_object_early_step < 0) & early, step_index.long(), first_object_early_step
+                ))
+                object_early_failed.logical_or_(early)
             object_pos_sum.add_(torch.where(valid, pos_error, 0.0))
             object_rot_sum.add_(torch.where(valid, rot_error, 0.0))
             if save:
@@ -359,7 +366,7 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
     if dynamic_object_eval:
         res["object_pos_threshold_m"] = OBJECT_POS_SUCCESS_M
         res["object_rot_threshold_deg"] = OBJECT_ROT_SUCCESS_DEG
-        res["object_early_fail_m"] = args.object_early_fail_m
+        res["object_early_fail_m"] = None if args.no_object_early_fail else args.object_early_fail_m
         res["tip_threshold_m"] = TIP_SUCCESS_M
         res["keypoint_threshold_m"] = KEYPOINT_SUCCESS_M
         res["max_object_pos_error_m"] = float(object_max_pos.max().item())

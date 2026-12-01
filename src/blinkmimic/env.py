@@ -24,6 +24,7 @@ from mjlab.sim import MujocoCfg, Simulation, SimulationCfg
 from mjlab.terrains import TerrainEntityCfg
 from mjlab.utils.spec_config import CollisionCfg
 
+from .actions import WRIST_DIM, fixed_wrist, wrist_residual, wrist_target
 from .dr import DomainRandomizer, XiLayout
 from .mdp import MAX_STEP_REWARD, MDP, flatten_state
 from .motion import CONTROL_DT, OBJECT_POSE_GOAL_DIM, HumanCommandAnchor, MotionLib
@@ -72,10 +73,18 @@ def dex_raw_residual(action: torch.Tensor, scale: float, clip: float) -> torch.T
     return torch.clamp(scale * torch.tanh(action), -clip, clip)
 
 
-def _object_cfg(path: str) -> EntityCfg:
+def _object_cfg(path: str, dynamic: bool) -> EntityCfg:
+    def load_spec():
+        spec = mujoco.MjSpec.from_file(path)
+        if dynamic:
+            for geom in spec.geoms:
+                if geom.contype or geom.conaffinity:
+                    geom.condim = 4
+        return spec
+
     return EntityCfg(
         init_state=EntityCfg.InitialStateCfg(pos=(0.0, 0.0, 0.0), rot=(1.0, 0.0, 0.0, 0.0), joint_pos={}),
-        spec_fn=lambda path=path: mujoco.MjSpec.from_file(path),
+        spec_fn=load_spec,
     )
 
 
@@ -137,17 +146,17 @@ def make_scene_cfg(robot: RobotSpec, num_envs: int, object_mjcf: str | None = No
             geom_names_expr=(r"collision_.*",),
             contype=1,
             conaffinity=2,
-            condim=3,
+            condim=4,
             priority=0,
             friction=(1.0, 0.5, 0.005),
             disable_other_geoms=False,
         ),)
     entities = {"robot": robot_cfg}
     if object_mjcf is not None:
-        entities["object"] = _object_cfg(object_mjcf)
+        entities["object"] = _object_cfg(object_mjcf, dynamic_object)
     if object_mjcfs is not None:
         for i, path in enumerate(object_mjcfs.values()):
-            entities[f"object_{i}"] = _object_cfg(path)
+            entities[f"object_{i}"] = _object_cfg(path, dynamic_object)
     return SceneCfg(
         num_envs=num_envs,
         env_spacing=0.0,
@@ -357,6 +366,9 @@ class TrackingSim:
         self.residual_ema = float(residual_ema)
         if not 0.0 <= self.residual_ema <= 1.0:
             raise ValueError("residual_ema must be in [0, 1]")
+        self.wrist_residual = mdp.wrist_residual
+        if self.wrist_residual and (not robot.kinematic_root or action_mode != "dex_residual" or residual_ema != 1.0):
+            raise ValueError("wrist residual requires a kinematic root, dex_residual and residual_ema=1")
         self.residual_prev = torch.zeros(self.N, self.J, device=dev)
         self._dbg_action = False
 
@@ -383,7 +395,7 @@ class TrackingSim:
         # ---- episode bookkeeping ----
         self.f = torch.zeros(self.N, dtype=torch.long, device=dev)
         self.ep_step = torch.zeros(self.N, dtype=torch.long, device=dev)
-        self.a_prev = torch.zeros(self.N, self.J, device=dev)
+        self.a_prev = torch.zeros(self.N, mdp.action_dim, device=dev)
         self.start_bin = torch.zeros(self.N, dtype=torch.long, device=dev)
         self.ep_disc_ret = torch.zeros(self.N, device=dev)
         self.ep_ret = torch.zeros(self.N, device=dev)
@@ -408,7 +420,7 @@ class TrackingSim:
         if human_command_anchor:
             self.human_anchor = HumanCommandAnchor(
                 self.f.clone(), torch.zeros(self.N, 3, device=dev), torch.zeros(self.N, 3, 3, device=dev),
-                torch.zeros_like(self.a_prev),
+                torch.zeros_like(self.residual_prev),
             )
         self.reset(torch.arange(self.N, device=dev))
 
@@ -491,23 +503,20 @@ class TrackingSim:
         """
         if not self.spec.kinematic_root:
             return
-        p = self.motion.root_p[frames]
-        R = self.motion.root_R[frames]
-        v = self.motion.root_v[frames]
-        w = self.motion.root_w[frames]
+        self._write_wrist(*self._reference_wrist(frames, next_frames, fraction), env_ids=env_ids)
+
+    def _reference_wrist(self, frames, next_frames=None, fraction=None):
+        p, R, v, w = self.motion.ref_state(frames)[:4]
         if next_frames is not None:
             if fraction is None:
                 raise ValueError("fraction is required when next_frames is provided")
-            p_next = self.motion.root_p[next_frames]
-            R_next = self.motion.root_R[next_frames]
-            v_next = self.motion.root_v[next_frames]
-            w_next = self.motion.root_w[next_frames]
+            p_next, R_next, v_next, w_next = self.motion.ref_state(next_frames)[:4]
             p = torch.lerp(p, p_next, fraction.unsqueeze(-1))
             v = torch.lerp(v, v_next, fraction.unsqueeze(-1))
             w = torch.lerp(w, w_next, fraction.unsqueeze(-1))
             q0, q1 = mat_to_quat(R), mat_to_quat(R_next)
             R = quat_to_mat(quat_slerp(q0, q1, fraction))
-        self._write_wrist(p, mat_to_quat(R), v, w, env_ids)
+        return p, mat_to_quat(R), v, w
 
     def _write_wrist(self, p, q, v, w, env_ids=None):
         origins = self.scene.env_origins if env_ids is None else self.scene.env_origins[env_ids]
@@ -875,8 +884,10 @@ class TrackingSim:
         o, o_state = self._obs, self._obs_state
         self._obs = None
         f = self.f.clone()
+        clip_end = self.motion.clip_end[self.motion.clip_id[f]]
+        f1 = torch.minimum(f + 1, clip_end)
         human_wrist = self.motion.human_commands is not None
-        if self.spec.kinematic_root and not human_wrist:
+        if self.spec.kinematic_root and not (human_wrist or self.wrist_residual):
             self._write_reference_root(f)
         S = self.state()
         object_s = self.object_state() if self.dynamic_object else None
@@ -884,7 +895,24 @@ class TrackingSim:
         xi = self.xi.clone()
         a_prev = self.a_prev.clone()
         ep_step = self.ep_step.clone()
-        if human_wrist:
+        legacy_wrist = None
+        if self.wrist_residual:
+            wrist = wrist_residual(a[..., :WRIST_DIM], a_prev[..., :WRIST_DIM])
+            if human_wrist:
+                # A live human command must already be available when the action is chosen.
+                reference = self.motion.command_root(f, self.human_anchor)
+            else:
+                reference = self.motion.ref_state(f1)[:4]
+                legacy_wrist = fixed_wrist(wrist, a_prev[..., :WRIST_DIM])
+            target_p, target_R, wrist_v, wrist_w = wrist_target(S, reference, wrist, CONTROL_DT, legacy_wrist)
+            start_p, start_quat = S[0], mat_to_quat(S[1])
+            target_quat = mat_to_quat(target_R)
+            start_wrist = (start_p, start_quat, wrist_v, wrist_w)
+            if legacy_wrist is not None:
+                start_wrist = tuple(torch.where(legacy_wrist, ref, active)
+                                    for ref, active in zip(self._reference_wrist(f), start_wrist))
+            self._write_wrist(*start_wrist)
+        elif human_wrist:
             start_p, start_R = S[:2]
             target_p, target_R = self.motion.command_root(f, self.human_anchor)
             start_quat, target_quat = mat_to_quat(start_R), mat_to_quat(target_R)
@@ -894,14 +922,15 @@ class TrackingSim:
             # command already available when the Actor chose this action.
             self._write_wrist(start_p, start_quat, wrist_v, wrist_w)
         if self.action_mode == "dex_residual":
-            raw = dex_raw_residual(a, self.residual_scale, self.residual_clip)
+            fingers = a[..., WRIST_DIM:] if self.wrist_residual else a
+            raw = dex_raw_residual(fingers, self.residual_scale, self.residual_clip)
             residual = self.residual_ema * raw + (1.0 - self.residual_ema) * self.residual_prev
             q_ref = self.motion.command_joints(f, self.human_anchor)
             target = q_ref + residual
-            act = raw
+            act = torch.cat((wrist, residual), dim=-1) if self.wrist_residual else raw
             if os.environ.get("BLINKMIMIC_DEBUG_ACTION") == "1" and not self._dbg_action:
                 self._dbg_action = True
-                rate = float(((raw - a_prev) ** 2).sum(-1).mean())
+                rate = float(((act - a_prev) ** 2).sum(-1).mean())
                 print(f"[action] q_ref[0,:4]={q_ref[0, :4].tolist()} raw={raw[0, :4].tolist()} "
                       f"residual={residual[0, :4].tolist()} target={target[0, :4].tolist()} "
                       f"|target-q_ref-residual|={float((target - q_ref - residual).abs().max()):.2e} "
@@ -910,8 +939,6 @@ class TrackingSim:
             target = self.default_q + xi[:, 1 : 1 + self.J] + self.alpha * a
             act = a
         self.robot.set_joint_position_target(target)
-        clip_end = self.motion.clip_end[self.motion.clip_id[f]]
-        f1 = torch.minimum(f + 1, clip_end)
         for _ in range(DECIMATION):
             self.scene.write_data_to_sim()
             if self.object_assist is not None:
@@ -921,10 +948,14 @@ class TrackingSim:
             if self.spec.kinematic_root:
                 substep = _ + 1
                 fraction = torch.full((self.N,), substep / DECIMATION, dtype=torch.float32, device=self.device)
-                if human_wrist:
+                if human_wrist or self.wrist_residual:
                     p = torch.lerp(start_p, target_p, fraction.unsqueeze(-1))
                     q = quat_slerp(start_quat, target_quat, fraction)
-                    self._write_wrist(p, q, wrist_v, wrist_w)
+                    command = (p, q, wrist_v, wrist_w)
+                    if legacy_wrist is not None:
+                        ref = self._reference_wrist(f, f1, fraction)
+                        command = tuple(torch.where(legacy_wrist, x, y) for x, y in zip(ref, command))
+                    self._write_wrist(*command)
                 else:
                     self._write_reference_root(f, next_frames=f1, fraction=fraction)
             if self.pipe.stateful:

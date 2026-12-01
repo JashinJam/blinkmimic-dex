@@ -56,7 +56,7 @@ class RunningNorm(nn.Module):
             self.count = tot
 
     def forward(self, x):
-        return (x - self.mean) / torch.sqrt(self.var + self.eps**2)
+        return ((x - self.mean) / self.std()).clamp(-10.0, 10.0)
 
     def std(self):
         return torch.sqrt(self.var + self.eps**2)
@@ -82,7 +82,8 @@ class WorldModel(nn.Module):
 
     def __init__(self, num_j: int, xi_dim: int, use_prev_action: bool = False, hidden=(2048, 2048, 2048),
                  contact_modes: bool = False, structured: bool = False, dt: float = 0.02,
-                 object_state_dim: int = 0, object_rotation_geometry: bool = False):  # fmt: skip
+                 object_state_dim: int = 0, object_rotation_geometry: bool = False,
+                 action_dim: int | None = None, kinematic_wrist: bool = False):  # fmt: skip
         """``contact_modes`` (InstantTrack): the last layer predicts the two feet's next-step ground contact
         and one increment head per contact mode (flight, left, right, double support); the increment is the
         mixture of the heads weighted by the predicted mode probabilities, so each head stays smooth within
@@ -98,9 +99,11 @@ class WorldModel(nn.Module):
         # ``structured`` = semi-implicit integration (positions follow the predicted velocities,
         # the net predicts velocity increments plus small position corrections)
         self.structured, self.dt = structured, dt
-        self.robot_out_dim = 3 + 3 + 3 + 3 + num_j + num_j
+        self.kinematic_wrist = kinematic_wrist
+        self.robot_out_dim = 2 * num_j + (0 if kinematic_wrist else 12)
         self.out_dim = self.robot_out_dim + self.object_state_dim
-        self.in_dim = inv_dim(num_j) + num_j * (2 if use_prev_action else 1) + xi_dim + self.object_state_dim
+        action_dim = num_j if action_dim is None else action_dim
+        self.in_dim = inv_dim(num_j) + action_dim * (2 if use_prev_action else 1) + xi_dim + self.object_state_dim
         n_out = 4 * self.out_dim + 2 if contact_modes else self.out_dim
         self.net = mlp(self.in_dim, list(hidden), n_out, act=nn.SiLU, layer_norm=True)
         if self.object_rotation_geometry:
@@ -160,6 +163,9 @@ class WorldModel(nn.Module):
             return inc
         J = self.num_j
         robot_inc, object_inc = inc[..., : self.robot_out_dim], inc[..., self.robot_out_dim :]
+        if self.kinematic_wrist:
+            dq, dqd = robot_inc.split(J, dim=-1)
+            return torch.cat((dq - self._joint_drift(S[5], S1[5]), dqd, object_inc), dim=-1)
         dp, dth, dv, dw, dq, dqd = robot_inc.split((3, 3, 3, 3, J, J), -1)
         gp, gth, gq = self._drift(S, S1[2], S1[3], S1[5])
         robot_target = torch.cat((dp - gp, dth - gth, dv, dw, dq - gq, dqd), -1)
@@ -169,33 +175,34 @@ class WorldModel(nn.Module):
         """Frame-local increments from S to S1."""
         p, R, v, w, q, qd = S
         p1, R1, v1, w1, q1, qd1 = S1
-        H = yaw_mat(R)
-        Rt = R.transpose(-1, -2)
-        robot_inc = torch.cat(
-            (
-                mv3(H.transpose(-1, -2), p1 - p),
-                so3_log(mm3(Rt, R1)),
-                mv3(Rt, v1 - v),
-                mv3(Rt, w1 - w),
-                q1 - q,
-                qd1 - qd,
-            ),
-            -1,
-        )
+        parts = (q1 - q, qd1 - qd)
+        if not self.kinematic_wrist:
+            Ht = yaw_mat(R).transpose(-1, -2)
+            Rt = R.transpose(-1, -2)
+            parts = (mv3(Ht, p1 - p), so3_log(mm3(Rt, R1)), mv3(Rt, v1 - v), mv3(Rt, w1 - w)) + parts
         if self.object_state_dim:
             if object_state is None or object_state1 is None:
                 raise ValueError("object state transition is required by this world model")
-            return torch.cat((robot_inc, self._object_difference(object_state, object_state1)), -1)
-        return robot_inc
+            parts += (self._object_difference(object_state, object_state1),)
+        return torch.cat(parts, dim=-1)
 
-    def step(self, S, a, a_prev, xi_n, object_state=None):
-        return self.step_c(S, a, a_prev, xi_n, object_state)[0]
+    def step(self, S, a, a_prev, xi_n, object_state=None, *, reference_root=None):
+        if self.kinematic_wrist and reference_root is None:
+            raise ValueError("the kinematic wrist state must be supplied by the caller")
+        prediction, _ = self.step_c(S, a, a_prev, xi_n, object_state)
+        if reference_root is None:
+            return prediction
+        # For a kinematic wrist the simulator supplies the root, and the
+        # predicted object slot is trained in that commanded wrist frame.
+        if self.object_state_dim:
+            state, object_prediction = prediction
+            return reference_root + state[4:], object_prediction
+        return reference_root + prediction[4:]
 
     def step_c(self, S, a, a_prev, xi_n, object_state=None):
         """Next state and next-step foot-contact logits (B, 2), or None without ``contact_modes``."""
         if self.object_state_dim and object_state is None:
             raise ValueError("object state is required by this world model")
-        p, R, v, w, q, qd = S
         y = run_mlp(self.net, self.in_norm(self.inputs(S, a, a_prev, xi_n, object_state)))
         logits = None
         if self.contact_modes:
@@ -213,9 +220,18 @@ class WorldModel(nn.Module):
             object_state1 = torch.cat((object_state1[..., :3], rotation, object_state1[..., 6:]), -1)
         return (S1, object_state1) if self.object_state_dim else S1, logits
 
+    def _joint_drift(self, qd, qd1):
+        return self.dt * ((1 - self.DRIFT_W) * qd + self.DRIFT_W * qd1)
+
     def integrate(self, S, d):
         """Next state from the denormalized network output ``d`` (the layout of ``targets``)."""
         p, R, v, w, q, qd = S
+        if self.kinematic_wrist:
+            dq, dqd = d.split(self.num_j, dim=-1)
+            qd1 = qd + dqd
+            if self.structured:
+                dq = dq + self._joint_drift(qd, qd1)
+            return S[:4] + (q + dq, qd1)
         H = yaw_mat(R)
         dp, dth, dv, dw, dq, dqd = d.split((3, 3, 3, 3, self.num_j, self.num_j), -1)
         v1 = v + mv3(R, dv)
@@ -230,26 +246,7 @@ class WorldModel(nn.Module):
 
     def state_error(self, S_hat, S, object_state_hat=None, object_state=None):
         """Frame-local state error components (same layout as ``targets``)."""
-        p, R, v, w, q, qd = S
-        ph, Rh, vh, wh, qh, qdh = S_hat
-        H = yaw_mat(R)
-        Rt = R.transpose(-1, -2)
-        robot_error = torch.cat(
-            (
-                mv3(H.transpose(-1, -2), ph - p),
-                so3_log(mm3(Rt, Rh)),
-                mv3(Rt, vh - v),
-                mv3(Rt, wh - w),
-                qh - q,
-                qdh - qd,
-            ),
-            -1,
-        )
-        if self.object_state_dim:
-            if object_state_hat is None or object_state is None:
-                raise ValueError("object state error is required by this world model")
-            return torch.cat((robot_error, self._object_difference(object_state, object_state_hat)), -1)
-        return robot_error
+        return self.increments(S, S_hat, object_state, object_state_hat)
 
 
 class TactileGRU(nn.Module):
@@ -399,6 +396,9 @@ def policy_ref_skip(a_: dict, robot):
 
 
 class Critic(nn.Module):
+    VALUE_MIN = -2.0
+    VALUE_MAX = 12.0
+
     def __init__(self, in_dim: int):
         super().__init__()
         self.net = mlp(in_dim, [256, 128], 1)
@@ -406,3 +406,12 @@ class Critic(nn.Module):
 
     def forward(self, x):
         return run_mlp(self.net, self.norm(x)).squeeze(-1)
+
+    def bootstrap(self, x):
+        return self(x).clamp(self.VALUE_MIN, self.VALUE_MAX)
+
+    @torch.no_grad()
+    def update_target(self, source: Critic, tau: float = 0.01):
+        for target, live in zip(self.parameters(), source.parameters()):
+            target.lerp_(live, tau)
+        self.norm.load_state_dict(source.norm.state_dict())

@@ -79,13 +79,14 @@ class SensingCfg:
         return self.delay_hold_prob is not None or self.imu is not None or self.joint_vel_filter is not None
 
 
-def obs_noise(cfg: SensingCfg, J: int, include_root_position_error: bool = False) -> torch.Tensor:
+def obs_noise(cfg: SensingCfg, J: int, include_root_position_error: bool = False,
+              action_dim: int | None = None) -> torch.Tensor:
     parts = (
         torch.full((J,), cfg.noise_joint_pos),
         torch.full((J,), cfg.noise_joint_vel),
         torch.full((3,), cfg.noise_ang_vel),
         torch.full((3,), cfg.noise_gravity),
-        torch.zeros(J),
+        torch.zeros(J if action_dim is None else action_dim),
         torch.full((6,), cfg.noise_ref_ori),
     )
     if include_root_position_error:

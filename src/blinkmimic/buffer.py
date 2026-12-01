@@ -8,12 +8,13 @@ from .mdp import state_dim
 
 
 def fields(num_j: int, xi_dim: int, obs_dim: int | None = None, obs_state_dim: int | None = None,
-           object_state_dim: int = 0, tactile_dim: int = 0) -> dict:
+           object_state_dim: int = 0, tactile_dim: int = 0, action_dim: int | None = None) -> dict:
+    action_dim = num_j if action_dim is None else action_dim
     out = {
         "s": (state_dim(num_j), torch.float32),
         "s1": (state_dim(num_j), torch.float32),
-        "a": (num_j, torch.float32),
-        "a_prev": (num_j, torch.float32),
+        "a": (action_dim, torch.float32),
+        "a_prev": (action_dim, torch.float32),
         "xi": (xi_dim, torch.float32),
         "r": ((), torch.float32),
         "f": ((), torch.long),
@@ -35,9 +36,10 @@ def fields(num_j: int, xi_dim: int, obs_dim: int | None = None, obs_state_dim: i
 
 class ReplayBuffer:
     def __init__(self, T: int, N: int, device: str, num_j: int, xi_dim: int, obs_dim: int | None = None,
-                 obs_state_dim: int | None = None, object_state_dim: int = 0, tactile_dim: int = 0):  # fmt: skip
+                 obs_state_dim: int | None = None, object_state_dim: int = 0, tactile_dim: int = 0,
+                 action_dim: int | None = None):  # fmt: skip
         self.T, self.N, self.device = T, N, device
-        self.fields = fields(num_j, xi_dim, obs_dim, obs_state_dim, object_state_dim, tactile_dim)
+        self.fields = fields(num_j, xi_dim, obs_dim, obs_state_dim, object_state_dim, tactile_dim, action_dim)
         self.data = {}
         for k, (shape, dt) in self.fields.items():
             shp = (T, N) + ((shape,) if isinstance(shape, int) else shape)
@@ -96,7 +98,7 @@ class ReplayBuffer:
         ages = t0.unsqueeze(-1) + torch.arange(k, device=self.device)
         rows = self._row(ages)
         e = env.unsqueeze(-1).expand_as(rows)
-        keys = ("s", "s1", "a", "a_prev", "xi", "cut")
+        keys = ("s", "s1", "a", "a_prev", "xi", "cut", "f")
         if "object_s" in self.data:
             keys += ("object_s", "object_s1")
         if "tactile" in self.data:
