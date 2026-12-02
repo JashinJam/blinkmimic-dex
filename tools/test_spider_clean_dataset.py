@@ -2,12 +2,15 @@ import unittest
 
 import mujoco
 import numpy as np
+import torch
 
 from convert_spider_sharpa import (
     DATA_ROOT, FK_LIMIT_M, FULL_ROOT, FoldedHand, Rejected, body_fixed_support, inspect_left, object_identity,
-    ordered_states, read_json, writable_output,
+    mapped_finger_ctrl, ordered_states, read_json, writable_output,
 )
-from curate_clean_dataset import p95_finger_acceleration, solve_split, zero_gate
+from blinkmimic.actions import filtered_dex_action
+from curate_clean_dataset import choose_balanced_split, p95_finger_acceleration, replay_gate, solve_split
+from replay_spider_sharpa import ACTION_CLIP, ACTION_SCALE, spider_ctrl_logits
 
 
 class ConversionTests(unittest.TestCase):
@@ -20,6 +23,20 @@ class ConversionTests(unittest.TestCase):
         np.testing.assert_array_equal(out, states.reshape(-1,35)[::2])
         np.testing.assert_array_equal(t, times.ravel()[::2])
         self.assertTrue(exact)
+
+    def test_position_actuators_are_mapped_by_transmission_in_qpos_order(self):
+        names = [f"joint_{index}" for index in range(22)]
+        bodies = "".join(f'<body><joint name="{name}"/><geom size=".01"/></body>' for name in names)
+        actuators = "".join(f'<position joint="{name}" kp="2"/>' for name in reversed(names))
+        model = mujoco.MjModel.from_xml_string(
+            f"<mujoco><worldbody>{bodies}</worldbody><actuator>{actuators}</actuator></mujoco>"
+        )
+        t = np.arange(12) / 100
+        controls = np.arange(264).reshape(2, 6, 22)
+        aligned = mapped_finger_ctrl(model, names, controls, t.reshape(2, 6), t[::2], True)
+        np.testing.assert_array_equal(aligned, controls.reshape(12, 22)[::2, ::-1])
+        interpolated = mapped_finger_ctrl(model, names, controls, t, t[::2] + .005, False)
+        np.testing.assert_array_equal(interpolated, aligned + 11)
 
     def test_invalid_time_and_nonunit_object_are_rejected(self):
         states = np.zeros((5,35))
@@ -66,7 +83,11 @@ class PublishedSceneTests(unittest.TestCase):
     def test_same_source_tip_locations_survive_free_wrist_folding(self):
         model = mujoco.MjModel.from_xml_path(str(self.scene))
         with np.load(self.raw, allow_pickle=False) as stream:
-            frames, _, _ = ordered_states(stream["qpos"], stream["time"], True)
+            frames, time, exact = ordered_states(stream["qpos"], stream["time"], True)
+            joints = FoldedHand.native().joints
+            ctrl = mapped_finger_ctrl(model, joints, stream["ctrl"], stream["time"], time, exact)
+            indices = [np.flatnonzero(model.actuator_trnid[:, 0] == model.joint(name).id).item() for name in joints]
+            np.testing.assert_array_equal(ctrl, stream["ctrl"].reshape(-1, model.nu)[::2, indices].astype(np.float32))
         wrist, finger, error, builtin, _ = FoldedHand.native().fold(model, frames)
         self.assertLess(error, FK_LIMIT_M)
         self.assertGreater(builtin, .005)
@@ -84,14 +105,32 @@ class GateTests(unittest.TestCase):
     def test_p95_degree_and_zero_residual_boundaries(self):
         self.assertEqual(p95_finger_acceleration(np.zeros((150,22))),0)
         native = dict(object_pos_m=.10,hand_contact_frac=.15,early_fail=False,contact_frames=15,
+                      frames_executed=100,full_replay=True,ctrl_clip_frac=0.,ctrl_applied_error_rad=0.,
                       object_rot_deg=10.,early_fail_step=None,wrist_d2_mm=.2,finger_d2_deg=.1)
         r = {}
-        zero_gate(r,native)
+        replay_gate(r,native)
         self.assertEqual(r["status"],"eligible")
-        for patch in ({"early_fail":True}, {"hand_contact_frac":.149}, {"object_pos_m":.101}):
+        for patch in ({"early_fail":True}, {"hand_contact_frac":.149}, {"object_pos_m":.101}, {"full_replay":False}):
             row = {}
-            zero_gate(row,{**native,**patch})
+            replay_gate(row,{**native,**patch})
             self.assertEqual(row["status"],"rejected_replay")
+
+    def test_open_loop_command_executes_clipped_pd_target_at_ema_one(self):
+        qpos = torch.rand(3, 22)
+        control = qpos + torch.linspace(-1, 1, 22)
+        logits, expected, clipped = spider_ctrl_logits(control, qpos)
+        previous = torch.rand_like(logits)
+        previous[:, :6] = 0  # the replay resets wrist residuals to zero
+        applied = filtered_dex_action(logits, previous, ACTION_SCALE, ACTION_CLIP, 1.0)
+        torch.testing.assert_close(applied[:, :6], torch.zeros(3, 6), rtol=0, atol=0)
+        torch.testing.assert_close(applied[:, 6:] + qpos,
+                                   qpos + (control - qpos).clamp(-ACTION_SCALE, ACTION_SCALE), rtol=0, atol=1e-6)
+        torch.testing.assert_close(applied[:, 6:], expected, rtol=0, atol=1e-6)
+        self.assertTrue(bool(clipped.any()))
+        zero, expected, clipped = spider_ctrl_logits(qpos, qpos)
+        self.assertEqual(torch.count_nonzero(zero), 0)
+        self.assertEqual(torch.count_nonzero(expected), 0)
+        self.assertFalse(bool(clipped.any()))
 
     def test_provisional_split_keeps_object_id_disjoint_with_distinct_visual_assets(self):
         rows = [dict(object_id=str(i//2),object_asset_id=str(i),source_dataset="hot3d_v2",
@@ -100,7 +139,19 @@ class GateTests(unittest.TestCase):
         self.assertEqual(len(test),6)
         self.assertTrue({r["object_id"] for r in train}.isdisjoint(r["object_id"] for r in test))
 
-    def test_formal_split_can_use_independently_curated_oakink2(self):
+    def test_imbalanced_pool_keeps_minorities_and_minimizes_largest_source(self):
+        eligible = []
+        for source, size in (("dexycb_lifted", 2), ("oakink_lifted", 4), ("hot3d_v2", 14), ("hrdexdb_24f", 23)):
+            eligible.extend(dict(source_dataset=source, object_id=f"{source}-{i}", clip=f"{source}-{i}",
+                                 hand_contact_frac=.3, it0_object_pos_cm=1.) for i in range(size))
+        train, test, bounds = choose_balanced_split(eligible)
+        self.assertEqual(bounds, (2, 12))
+        self.assertEqual(sum(row["source_dataset"] == "dexycb_lifted" for row in train), 2)
+        self.assertEqual(sum(row["source_dataset"] == "oakink_lifted" for row in train), 4)
+        self.assertEqual(len(train), 30)
+        self.assertGreaterEqual(len(test), 6)
+
+    def test_formal_split_balances_sources_and_keeps_both_gated_mugs(self):
         datasets = ["dexycb_lifted","hot3d_v2","hrdexdb_24f","oakink_lifted"]
         rows = [dict(object_id=f"released_{i}",source_dataset=datasets[i%4],clip=f"released_{i}",
                      hand_contact_frac=.3,it0_object_pos_cm=1.) for i in range(42)]
@@ -111,6 +162,9 @@ class GateTests(unittest.TestCase):
         train,test = solve_split(rows,True)
         self.assertGreaterEqual(len(train),30)
         self.assertGreaterEqual(len(test),6)
+        self.assertEqual({r["clip"] for r in train if r["object_id"] == "S10021"}, {"9decc2b1", "4e9026b0"})
+        for source in datasets:
+            self.assertIn(sum(r["source_dataset"] == source for r in train), range(6, 9))
         self.assertTrue({r["object_id"] for r in train}.isdisjoint(r["object_id"] for r in test))
 
 

@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict, deque
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
+from functools import lru_cache
+from itertools import repeat
 import hashlib
 import json
 from pathlib import Path
 import os
 import re
+import tempfile
 import xml.etree.ElementTree as ET
 
 import mujoco
@@ -23,6 +27,7 @@ FULL_ROOT = DATA_ROOT / "ready/spider_sharpa_full"
 EXAMPLES_ROOT = DATA_ROOT / "ready/spider_oakinkv2_ex"
 FULL_DATASETS = ("dexycb_lifted", "hot3d_v2", "hrdexdb_24f", "oakink_lifted")
 FINGERS = ("thumb", "index", "middle", "ring", "pinky")
+O2_EXAMPLES = frozenset(("pick_spoon_bowl", "pour_tube", "stir_beaker", "wipe_board"))
 FK_LIMIT_M = 1e-4
 HANDS_CLEARANCE_M = .15
 BLOCKED_OBJECT_IDS = {"O02@0039@00002", "O02@0048@00001"}
@@ -148,6 +153,35 @@ def ordered_states(qpos, time, full):
     return values, grid, False
 
 
+def mapped_finger_ctrl(model, joints, controls, source_time, selected_time, exact):
+    """Pick actuators by joint transmission and align them to the qpos frame clock."""
+    joint_ids = [model.joint(name).id for name in joints]
+    transmission = model.actuator_trntype == mujoco.mjtTrn.mjTRN_JOINT
+    indices = []
+    for name, joint in zip(joints, joint_ids):
+        match = np.flatnonzero(transmission & (model.actuator_trnid[:, 0] == joint))
+        require(len(match) == 1, f"expected_one_position_actuator:{name}")
+        index = int(match[0])
+        require(np.allclose(model.actuator_gear[index], [1, 0, 0, 0, 0, 0], atol=1e-7, rtol=0)
+                and model.actuator_biastype[index] == mujoco.mjtBias.mjBIAS_AFFINE
+                and model.actuator_gainprm[index, 0] > 0
+                and abs(model.actuator_gainprm[index, 0] + model.actuator_biasprm[index, 1]) < 1e-6,
+                f"finger_actuator_is_not_joint_position_control:{name}")
+        indices.append(index)
+    clock = np.asarray(source_time, dtype=float).ravel()
+    controls = np.asarray(controls)
+    require(controls.ndim >= 2 and controls.shape[-1] == model.nu
+            and controls.size == model.nu * len(clock), "finger_ctrl_time_or_actuator_shape_mismatch")
+    values = controls.reshape(-1, model.nu)[:, indices]
+    require(np.isfinite(values).all(), "nonfinite_finger_ctrl")
+    if exact:
+        index = np.searchsorted(clock, selected_time - 1e-7)
+        require(index.max() < len(clock) and np.allclose(clock[index], selected_time, atol=1e-7, rtol=0),
+                "finger_ctrl_exact_clock_mismatch")
+        return values[index].astype(np.float32)
+    return np.column_stack([np.interp(selected_time, clock, u) for u in values.T]).astype(np.float32)
+
+
 @dataclass
 class FoldedHand:
     model: mujoco.MjModel
@@ -218,8 +252,18 @@ def vec(values):
 def _publish_xml(tree, path):
     path.parent.mkdir(parents=True, exist_ok=True)
     ET.indent(tree)
-    with path.open("xb") as stream:
-        ET.ElementTree(tree).write(stream, encoding="utf-8")
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".mjcf-", delete=False) as stream:
+        temp = Path(stream.name)
+        try:
+            ET.ElementTree(tree).write(stream, encoding="utf-8")
+            stream.close()
+            try:
+                os.link(temp, path)
+            except FileExistsError:
+                # Multiple clips can share the same content-addressed asset.
+                pass
+        finally:
+            temp.unlink()
 
 
 def check_dynamic_mjcf(path):
@@ -339,7 +383,8 @@ def discover():
         if row["robot_type"] != "sharpa":
             continue
         task = row["task"]
-        source = row["source_dataset"]
+        source = row["dataset"]
+        require(source in FULL_DATASETS, f"unknown_release_dataset:{source}")
         clip_dir = FULL_ROOT / row["path"]
         metadata = read_json(clip_dir.parent / "task_info.json")
         yield (source, task, clip_dir, metadata, row)
@@ -383,30 +428,38 @@ def convert(row, output, hand, ordinal, result):
     check_rigid_task(task, identity, info)
     path = canonical_file(folder / ("trajectory_mjwp.npz" if full else "trajectory_mjwp_fast.npz"))
     scene = canonical_file(folder.parent / "scene.xml")
-    ik = canonical_file(folder / "trajectory_kinematic.npz")
+    ik = folder / "trajectory_kinematic.npz"
+    o2_pending = source == "oakinkv2_ex" and task in O2_EXAMPLES
+    require(o2_pending or ik.is_file(), "missing_source_kinematic_reference")
     base = FULL_ROOT / "processed" / source if full else EXAMPLES_ROOT
     mano = base / "mano/right" / task / folder.name / "trajectory_keypoints.npz"
-    result.update(source_motion_path=str(path), source_scene=str(scene), kinematic_npz_path=str(ik),
-                  mano_path=str(mano) if mano.is_file() else "")
+    result.update(source_motion_path=str(path), source_scene=str(scene), kinematic_npz_path=str(canonical_file(ik)) if ik.is_file() else "",
+                  mano_path=str(canonical_file(mano)) if mano.is_file() else "",
+                  replay_mode="spider_ctrl", o1_lineage_status="o1_mano_pending" if o2_pending else "verified")
     with np.load(path, allow_pickle=False) as physical:
         success = bool(np.all(physical["succeeded"])) if "succeeded" in physical else False
         if full and "succeeded" not in physical:
             metrics = read_json(folder / "metrics.json")
             success = metrics.get("ok") is True and metrics.get("success") is True and metrics.get("bimanual") is False
         require(success, "spider_optimization_did_not_succeed")
-        qpos, times, exact = ordered_states(physical["qpos"], physical["time"], full)
+        source_time = physical["time"]
+        controls = physical["ctrl"]
+        qpos, times, exact = ordered_states(physical["qpos"], source_time, full)
     result.update(frames=len(qpos), duration_s=float(times[-1]-times[0]),
                   net_lift_m=float(qpos[-1,30]-qpos[0,30]), exact_state_subsample=exact)
     require(len(qpos) >= 75 if full else result["duration_s"] >= 3.0 - 1e-7, "incomplete_or_short_motion")
     require(not full or result["net_lift_m"] >= .10, "net_lift_under_10cm")
-    require(mano.is_file(), "missing_source_mano_keypoints")
+    require(mano.is_file() or (o2_pending and not info.get("left_object_mesh_dir")),
+            "missing_single_hand_source_keypoints")
     model = mujoco.MjModel.from_xml_path(str(scene))
     obj = model.body("right_object").id
     colliders = np.flatnonzero(model.geom_bodyid == obj)
     radius = float(np.max(np.linalg.norm(model.geom_pos[colliders],axis=-1) + model.geom_rbound[colliders]))
-    with np.load(canonical_file(mano), allow_pickle=False) as human:
-        clearance = inspect_left(human, bool(info.get("left_object_mesh_dir")), radius)
-    result["min_left_object_surface_clearance_bound_m"] = clearance
+    if mano.is_file():
+        with np.load(canonical_file(mano), allow_pickle=False) as human:
+            clearance = inspect_left(human, bool(info.get("left_object_mesh_dir")), radius)
+        result["min_left_object_surface_clearance_bound_m"] = clearance
+    finger_ctrl = mapped_finger_ctrl(model, hand.joints, controls, source_time, times, exact)
     wrist, finger, error, builtin, offsets = hand.fold(model, qpos)
     result.update(fk_tip_max_err_mm=1000*error, builtin_site_difference_mm=1000*builtin,
                   source_tip_local_offset_mm=(1000*offsets).tolist())
@@ -416,13 +469,31 @@ def convert(row, output, hand, ordinal, result):
     motion_path = output / "converted" / f"{result['clip']}.npz"
     motion_path.parent.mkdir(exist_ok=True)
     np.savez_compressed(motion_path, root_pos=wrist[:,:3], root_quat_wxyz=wrist[:,3:], joint_pos=finger,
-                        joint_names=np.asarray(hand.joints), object_pos=qpos[:,28:31].astype(np.float32),
+                        finger_ctrl=finger_ctrl, joint_names=np.asarray(hand.joints), object_pos=qpos[:,28:31].astype(np.float32),
                         object_quat_wxyz=qpos[:,31:35].astype(np.float32), fps=np.float32(50),
                         source_object_id=np.asarray(identity), object_id=np.asarray(asset_id),
                         source_clip=np.asarray(task), source_fps_time=times, reference_source=np.asarray("spider_mjwp"))
-    result.update(motion_path=str(motion_path), motion_sha256=sha256(motion_path), source_sha256=sha256(path),
+    result.update(finger_ctrl_channels=finger_ctrl.shape[1], motion_path=str(motion_path), motion_sha256=sha256(motion_path), source_sha256=sha256(path),
                   object_asset_id=asset_id, object_mjcf=str(object_xml), context_xml=context, source_floor_z_m=ground,
                   support=support or attached_support, **values, conversion_status="converted")
+
+
+@lru_cache(maxsize=1)
+def folded_hand():
+    return FoldedHand.native()
+
+
+def convert_task(item, output):
+    ordinal, task = item
+    source, name, _, _, _ = task
+    row = dict(clip=f"{source}__{name}", source_dataset=source, source_task=name, conversion_status="rejected")
+    if task[-1] is not None:
+        row.update(release_label=task[-1]["source_dataset"], release_seed=task[-1]["seed"])
+    try:
+        convert(task, output, folded_hand(), ordinal, row)
+    except (Rejected, OSError, ValueError, KeyError, IndexError) as exc:
+        row["excluded_reason"] = str(exc)
+    return row
 
 
 def main():
@@ -430,23 +501,40 @@ def main():
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--per-source", type=int, default=28)
     parser.add_argument("--offset", type=int, default=0, help="advance each source through its deterministic object order")
+    parser.add_argument("--all", action="store_true", help="convert the complete verified release and the four O2 examples")
+    parser.add_argument("--resume-inventory", type=Path,
+                        help="reuse already converted rows and rerun rejected or missing entries")
+    parser.add_argument("--workers", type=int, default=1)
     args = parser.parse_args()
-    require(args.per_source > 0 and args.offset >= 0, "invalid_sampling_window")
+    require(args.workers > 0 and args.per_source > 0 and args.offset >= 0, "invalid_sampling_window")
     output = writable_output(args.output)
     output.mkdir(parents=True, exist_ok=True)
-    catalog = output / "converted_inventory.json"
+    catalog = output / ("converted_inventory_resumed.json" if args.resume_inventory else "converted_inventory.json")
     require(not catalog.exists(), "output_conversion_inventory_already_exists")
-    model = FoldedHand.native()
+    candidates = list(discover()) if args.all else list(stratify(discover(), args.per_source, args.offset))
+    if args.all:
+        require(len(candidates) == 1616, "verified_release_count_mismatch")
+    prior = {}
+    if args.resume_inventory:
+        require(args.all, "resume_inventory_requires_all")
+        previous = json.loads(writable_output(args.resume_inventory).read_text())
+        for row in previous:
+            if row["conversion_status"] == "converted":
+                require(Path(row["motion_path"]).parent == output / "converted", "resume_output_mismatch")
+                require(sha256(Path(row["motion_path"])) == row["motion_sha256"], "resume_motion_hash_mismatch")
+                prior[row["clip"]] = row
+    keys = [f"{task[0]}__{task[1]}" for task in candidates]
+    missing = ((i, task) for i, task in enumerate(candidates) if keys[i] not in prior)
+    with ProcessPoolExecutor(max_workers=args.workers) as pool:
+        for row in pool.map(convert_task, missing, repeat(output), chunksize=2):
+            prior[row["clip"]] = row
+            print(row["clip"], row["conversion_status"], row.get("excluded_reason", ""), flush=True)
     rows = []
-    for ordinal, task in enumerate(stratify(discover(), args.per_source, args.offset)):
-        source, name, _, _, _ = task
-        row = dict(clip=f"{source}__{name}", source_dataset=source, source_task=name, conversion_status="rejected")
-        try:
-            convert(task, output, model, ordinal, row)
-        except (Rejected, OSError, ValueError, KeyError) as exc:
-            row["excluded_reason"] = str(exc)
+    for key, task in zip(keys, candidates):
+        row = prior[key]
+        if task[-1] is not None:
+            row.update(release_label=task[-1]["source_dataset"], release_seed=task[-1]["seed"])
         rows.append(row)
-        print(row["clip"], row["conversion_status"], row.get("excluded_reason", ""), flush=True)
     catalog.write_text(json.dumps(rows, ensure_ascii=False, indent=2) + "\n")
 
 

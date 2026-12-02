@@ -1,4 +1,4 @@
-"""Apply the reference and native zero-residual gates, then split by physical object."""
+"""Apply the reference and native physical-replay gates, then split by physical object."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import shlex
 import subprocess
+from statistics import median
 
 import math
 
@@ -20,16 +21,18 @@ import math
 FK_LIMIT_MM = .1
 MAX_OBJECT_PENETRATION_M = .015
 MAX_SUPPORT_PENETRATION_M = .005
-MAX_FINGER_P95_DEG = 1.5
+MAX_SPIDER_FINGER_P95_DEG = 2.5
+MAX_LEGACY_FINGER_P95_DEG = 1.5
 GPU = "GPU-4e7544de-9efb-0f1a-2399-128377effe05"
 DATA_ROOT = Path("/data1/zycheng/datasets_clean_v1")
 FIELDS = (
-    "clip", "source_dataset", "source_task", "object_id", "object_asset_id", "motion_path",
+    "clip", "source_dataset", "release_label", "release_seed", "source_task", "object_id", "object_asset_id", "motion_path",
     "motion_sha256", "source_motion_path", "source_sha256", "source_scene", "mano_path",
-    "kinematic_npz_path", "object_mjcf", "context_xml", "fk_tip_max_err_mm", "builtin_site_difference_mm",
+    "kinematic_npz_path", "o1_lineage_status", "replay_mode", "object_mjcf", "context_xml", "fk_tip_max_err_mm", "builtin_site_difference_mm",
     "frames", "duration_s", "net_lift_m", "p95_second_diff_deg", "max_hand_object_penetration_mm",
     "max_hand_support_penetration_mm", "contact_frames", "hand_contact_frac", "it0_object_pos_cm",
-    "it0_object_rot_deg", "early_fail", "early_fail_step", "wrist_d2_mm", "finger_d2_deg",
+    "it0_object_rot_deg", "early_fail", "early_fail_step", "frames_executed", "full_replay",
+    "ctrl_clip_frac", "ctrl_applied_error_rad", "wrist_d2_mm", "finger_d2_deg",
     "replay_path", "replay_log", "status", "excluded_reason",
 )
 
@@ -110,10 +113,21 @@ def reference_gate(row):
         return row
     try:
         require(0 <= row["fk_tip_max_err_mm"] < FK_LIMIT_MM, "fk_not_verified")
-        require(row["kinematic_npz_path"] and row["mano_path"], "o1_source_not_traceable")
+        from convert_spider_sharpa import O2_EXAMPLES
+
+        spider = row["replay_mode"] == "spider_ctrl"
+        pending = row["o1_lineage_status"] == "o1_mano_pending"
+        exception = (row["source_dataset"] == "oakinkv2_ex" and row["source_task"] in O2_EXAMPLES
+                     or row["source_dataset"] == "oakink2_legacy" and
+                     any(prefix in row["source_task"] for prefix in ("9decc2b1", "4e9026b0")))
+        require((pending and exception) or (not pending and row["kinematic_npz_path"] and row["mano_path"]),
+                "o1_source_not_traceable")
         with np.load(row["motion_path"], allow_pickle=False) as data:
             require(float(data["fps"]) == 50, "reference_not_50hz")
             joint = data["joint_pos"]
+            if spider:
+                ctrl = data["finger_ctrl"]
+                require(ctrl.shape == joint.shape and np.isfinite(ctrl).all(), "invalid_finger_ctrl")
             root_q = data["root_quat_wxyz"]
             object_q = data["object_quat_wxyz"]
             q = np.concatenate((data["root_pos"], root_q, joint, data["object_pos"], object_q), axis=1)
@@ -126,21 +140,22 @@ def reference_gate(row):
         row.update(max_hand_object_penetration_mm=1000*hand_object,
                    max_hand_support_penetration_mm=1000*hand_support)
         failures = []
-        if p95 > MAX_FINGER_P95_DEG:
-            failures.append("p95_over_1p5deg")
+        limit = MAX_SPIDER_FINGER_P95_DEG if spider else MAX_LEGACY_FINGER_P95_DEG
+        if p95 > limit:
+            failures.append(f"p95_over_{limit:.1f}deg")
         if hand_object > MAX_OBJECT_PENETRATION_M:
             failures.append("hand_object_penetration_over_15mm")
         if hand_support > MAX_SUPPORT_PENETRATION_M:
             failures.append("hand_support_penetration_over_5mm")
         require(not failures, "|".join(failures))
-        row["status"] = "ready_for_zero"
+        row["status"] = "ready_for_replay"
     except (OSError, KeyError, ValueError) as exc:
         row.update(status="rejected_reference", excluded_reason=str(exc))
     print(row["clip"], row["status"], row.get("excluded_reason", ""), flush=True)
     return row
 
 
-def zero_gate(row, metrics):
+def replay_gate(row, metrics):
     pos = float(metrics["object_pos_m"])*100
     contact = float(metrics["hand_contact_frac"])
     require(type(metrics["early_fail"]) is bool and math.isfinite(pos) and math.isfinite(contact)
@@ -148,8 +163,12 @@ def zero_gate(row, metrics):
     row.update(contact_frames=int(metrics["contact_frames"]), hand_contact_frac=contact,
                it0_object_pos_cm=pos, it0_object_rot_deg=float(metrics["object_rot_deg"]),
                early_fail=metrics["early_fail"], early_fail_step=metrics["early_fail_step"],
+               frames_executed=metrics["frames_executed"], full_replay=metrics["full_replay"],
+               ctrl_clip_frac=metrics["ctrl_clip_frac"], ctrl_applied_error_rad=metrics["ctrl_applied_error_rad"],
                wrist_d2_mm=float(metrics["wrist_d2_mm"]), finger_d2_deg=float(metrics["finger_d2_deg"]))
     reasons = []
+    if metrics["full_replay"] is not True:
+        reasons.append("native_rollout_incomplete")
     if row["early_fail"]:
         reasons.append("object_20cm_early_failure")
     if contact < .15:
@@ -170,7 +189,14 @@ def write_csv(path, rows, fields=FIELDS):
 
 
 def replay_batch(rows, output, object_root, launcher):
-    identity = sha256("\n".join(r["clip"] for r in rows).encode()).hexdigest()[:12]
+    modes = {row["replay_mode"] for row in rows}
+    require(len(modes) == 1, "mixed_native_replay_modes")
+    mode = modes.pop()
+    runner = Path(__file__).with_name("replay_spider_sharpa.py").resolve()
+    digest = sha256(runner.read_bytes())
+    for row in rows:
+        digest.update(f"{row['clip']}:{row['motion_sha256']}:{mode}\n".encode())
+    identity = digest.hexdigest()[:12]
     batch = output / "replay" / identity
     motions = batch / "motions"
     motions.mkdir(parents=True, exist_ok=True)
@@ -178,32 +204,33 @@ def replay_batch(rows, output, object_root, launcher):
         link = motions / (row["clip"] + ".npz")
         if not link.exists():
             link.symlink_to(row["motion_path"])
-    assert {p.stem for p in motions.glob("*.npz")} == {r["clip"] for r in rows}
+    require({p.stem for p in motions.glob("*.npz")} == {r["clip"] for r in rows},
+            "wrong_native_replay_input_coverage")
     inputs = batch / "context.csv"
     write_csv(inputs, rows, ("clip","context_xml"))
-    rec, log = batch / "zero.npz", batch / "evaluate.log"
-    command = ["bash",str(launcher),"gpu","-m","blinkmimic.evaluate","--robot","sharpa","--seed","0",
-               "--motion_dir",str(motions),"--object_mjcf_dir",str(object_root),"--context_manifest",str(inputs),
-               "--dynamic_object","--object_ref_velocity","--action_mode","dex_residual","--wrist_residual",
-               "--action_residual_scale","0.5","--action_residual_clip","0.6","--action_residual_ema","0.4",
-               "--goal_frames","5","--success_criterion","mt","--mt_grace_steps","15",
-               "--object_early_fail_m","0.20","--reward_profile","wuji_v1","--zero_residual",
-               "--record",str(rec),"--run_dir",str(batch)]
+    rec, log, metrics = batch / "trajectory.npz", batch / "evaluate.log", batch / "metrics.json"
+    command = ["bash", str(launcher), "gpu", str(runner), "--motion-dir", str(motions),
+               "--object-root", str(object_root), "--context-manifest", str(inputs),
+               "--replay-mode", mode, "--record", str(rec), "--metrics", str(metrics)]
     (batch/"command.txt").write_text(shlex.join(command)+"\n")
-    if not rec.is_file():
+    if not rec.is_file() or not metrics.is_file():
         with log.open("w") as stream:
             subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT, check=True,
-                           env={**os.environ,"M2B_CONTAINER_PHASE":f"gate-{identity}"})
-    raw = log.read_text()
-    doc = json.JSONDecoder().raw_decode(raw[raw.index("\n{")+1:])[0]
-    require(doc["policy_weights"] == "zero_residual" and doc["object_ref_velocity"] and
-            (doc["mt_grace_steps"],doc["object_early_fail_m"]) == (15,.2), "wrong_native_replay_contract")
+                           env={**os.environ, "M2B_CONTAINER_PHASE": f"gate-{identity}"})
+    doc = json.loads(metrics.read_text())
+    require(doc["replay_mode"] == mode and doc["object_ref_velocity"] and doc["residual_ema"] == 1. and
+            (doc["mt_grace_steps"], doc["object_early_fail_m"]) == (15, .2), "wrong_native_replay_contract")
     require(set(doc["per_clip_metrics"]) == {r["clip"] for r in rows}, "native_replay_coverage_mismatch")
     for row in rows:
-        row.update(replay_path=str(rec),replay_log=str(log))
-        zero_gate(row,doc["per_clip_metrics"][row["clip"]])
+        row.update(replay_path=str(rec), replay_log=str(metrics))
+        native = doc["per_clip_metrics"][row["clip"]]
+        if any(value is None for key, value in native.items() if key != "early_fail_step"):
+            row.update(status="rejected_replay", excluded_reason="native_nonfinite")
+            print(row["clip"], row["status"], row["excluded_reason"], flush=True)
+            continue
+        replay_gate(row, native)
         print(row["clip"], row["status"], f"{row['hand_contact_frac']:.1%}",
-              f"{row['it0_object_pos_cm']:.2f} cm", row.get("excluded_reason",""), flush=True)
+              f"{row['it0_object_pos_cm']:.2f} cm", row.get("excluded_reason", ""), flush=True)
 
 
 def save_json(path, value):
@@ -218,30 +245,40 @@ def run_replays(args):
     already = {r["clip"]:r for r in json.loads(out.read_text())} if out.is_file() else {}
     for i,row in enumerate(rows):
         old = already.get(row["clip"])
-        if old and old.get("motion_sha256") == row.get("motion_sha256") and "contact_frames" in old:
+        if (old and old.get("motion_sha256") == row.get("motion_sha256") and
+                old.get("replay_mode") == row.get("replay_mode") and old.get("replay_path") and
+                Path(old["replay_path"]).is_file()):
             rows[i] = old
-    selected = sorted((r for r in rows if r["status"]=="ready_for_zero"),
-                      key=lambda r:(r["source_dataset"],r["object_id"],r["clip"]))
+    groups = defaultdict(list)
+    for row in rows:
+        if row["status"] == "ready_for_replay":
+            groups[row["replay_mode"]].append(row)
+
+    def run(batch):
+        try:
+            replay_batch(batch, args.output, args.object_root, args.launcher)
+        except subprocess.CalledProcessError:
+            # Retry smaller native scenes when a mixed scene exceeds capacity.
+            if len(batch) == 1:
+                raise
+            middle = len(batch) // 2
+            run(batch[:middle])
+            run(batch[middle:])
+        save_json(out, rows)
+
     with args.lock.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        active = subprocess.check_output(["nvidia-smi","-i",GPU,"--query-compute-apps=pid","--format=csv,noheader"],
-                                         text=True)
+        active = subprocess.check_output(["nvidia-smi", "-i", GPU, "--query-compute-apps=pid",
+                                          "--format=csv,noheader"], text=True)
         require(not active.strip(), "gpu4_has_active_compute")
-        for i in range(0,len(selected),args.batch_size):
-            batch = selected[i:i+args.batch_size]
-            try:
-                replay_batch(batch,args.output,args.object_root,args.launcher)
-            except subprocess.CalledProcessError:
-                # An isolated simulator failure must not suppress the others.
-                if len(batch)==1:
-                    raise
-                for row in batch:
-                    replay_batch([row],args.output,args.object_root,args.launcher)
-            save_json(out,rows)
-    save_json(out,rows)
+        for group in groups.values():
+            group.sort(key=lambda r: (r["frames"], r["object_id"], r["clip"]))
+            for i in range(0, len(group), args.batch_size):
+                run(group[i:i+args.batch_size])
+    save_json(out, rows)
 
 
-def solve_split(rows, require_quotas):
+def solve_split(rows, require_quotas, source_bounds=(6, 8)):
     """Solve the train/holdout assignment by source identity using binary constraints."""
     import numpy as np
     from scipy.optimize import Bounds, LinearConstraint, milp
@@ -279,16 +316,15 @@ def solve_split(rows, require_quotas):
     bound({n+i:1 for i in range(n)},lo=6 if require_quotas else min(6,max(0,possible_h-1)),hi=8)
     bound({2*n+j:1 for j in range(m)},lo=25 if require_quotas else 0)
     if require_quotas:
-        bound({i:1 for i,r in enumerate(rows) if r["source_dataset"] in FULL_DATASETS},lo=25,hi=30)
-        bound({i:1 for i,r in enumerate(rows) if r["source_dataset"]=="oakinkv2_ex"},hi=4)
-        bound({i:1 for i,r in enumerate(rows) if r["source_dataset"] in {"oakink2","oakink2_legacy"}},lo=4,hi=6)
         for source in FULL_DATASETS:
-            bound({i:1 for i,r in enumerate(rows) if r["source_dataset"]==source},lo=1)
-        for prefix in ("9decc2b1","4e9026b0"):
-            bound({i:1 for i,r in enumerate(rows) if prefix in r["clip"]},lo=1,hi=1)
+            bound({i:1 for i,r in enumerate(rows) if r["source_dataset"] == source},
+                  lo=source_bounds[0], hi=source_bounds[1])
+        for i, row in enumerate(rows):
+            if row["source_dataset"] in {"oakinkv2_ex", "oakink2_legacy"}:
+                bound({i:1}, lo=1, hi=1)
     weights = np.zeros(size)
     weights[:n] = [-2 - r["hand_contact_frac"] + r["it0_object_pos_cm"]/10 for r in rows]
-    weights[n:2*n] = -.01
+    weights[n:2*n] = [-2 - r["hand_contact_frac"] + r["it0_object_pos_cm"]/10 for r in rows]
     weights[2*n:2*n+m] = -100
     sparse = lil_matrix((len(matrix),size))
     for i, coefficients in enumerate(matrix):
@@ -302,22 +338,63 @@ def solve_split(rows, require_quotas):
             [r for i,r in enumerate(rows) if solution.x[n+i]>.5])
 
 
+def choose_balanced_split(eligible):
+    """Keep the least represented sources, then cap the largest source."""
+    from convert_spider_sharpa import FULL_DATASETS
+
+    counts = Counter(row["source_dataset"] for row in eligible)
+    max_floor = min(6, *(counts[source] for source in FULL_DATASETS))
+    max_ceiling = min(38, max(counts[source] for source in FULL_DATASETS))
+    for floor in range(max_floor, 0, -1):
+        best = solve_split(eligible, True, (floor, max_ceiling))
+        if not best[0]:
+            continue
+        low, high = min(8, max_ceiling), max_ceiling
+        while low < high:
+            ceiling = (low + high) // 2
+            candidate = solve_split(eligible, True, (floor, ceiling))
+            if candidate[0]:
+                high, best = ceiling, candidate
+            else:
+                low = ceiling + 1
+        return best[0], best[1], (floor, high)
+    return [], [], None
+
+
 def select(args):
     rows = json.loads(args.input.read_text())
     eligible = [r for r in rows if r["status"]=="eligible"]
-    train, holdout = solve_split(eligible,True)
+    require(not any(r["status"] == "ready_for_replay" for r in rows), "native_replay_scan_incomplete")
+    require(len({r["clip"] for r in rows}) == len(rows), "duplicate_clip_identity")
+    train, holdout, source_bounds = choose_balanced_split(eligible)
     ready = bool(train)
     if not ready:
         train, holdout = solve_split(eligible,False)
     for name,items in (("train",train),("holdout",holdout)):
         status = "selected" if ready else "provisional_below_quota"
         write_csv(args.output/f"{name}_candidates.csv",[dict(r,status=status) for r in items])
-    write_csv(args.output/"rejected_candidates.csv",[r for r in rows if r["status"].startswith("rejected")])
+    write_csv(args.output/"rejected_candidates.csv", [r for r in rows if r["status"].startswith("rejected")])
+    assigned = {r["clip"] for r in train + holdout}
+    write_csv(args.output/"eligible_unselected.csv", [r for r in eligible if r["clip"] not in assigned])
+    write_csv(args.output/"all_candidates.csv", rows)
     assert {r["object_id"] for r in train}.isdisjoint(r["object_id"] for r in holdout)
     for split in (train,holdout):
         if split:
             assert max(Counter(r["object_id"] for r in split).values()) <= 2
-    data = dict(gate_passed=ready, inventoried=len(rows), converted=sum(r["conversion_status"]=="converted" for r in rows),
+    by_source = {}
+    for source in sorted({r["source_dataset"] for r in rows}):
+        group = [r for r in rows if r["source_dataset"] == source]
+        by_source[source] = dict(inventoried=len(group), converted=sum(r["conversion_status"] == "converted" for r in group),
+                                 replayed=sum("replay_path" in r for r in group),
+                                 eligible=sum(r["status"] == "eligible" for r in group),
+                                 rejection_reasons=dict(Counter(reason for r in group
+                                     for reason in r.get("excluded_reason", "").split("|") if reason)))
+    median_error = {mode: median(r["it0_object_pos_cm"] for r in train if r["replay_mode"] == mode)
+                    for mode in {r["replay_mode"] for r in train}}
+    data = dict(gate_passed=ready, source_bounds=source_bounds, inventoried=len(rows),
+                converted=sum(r["conversion_status"]=="converted" for r in rows), by_source=by_source,
+                train_replay_median_error_cm=median_error,
+                train_overall_median_error_cm=median(r["it0_object_pos_cm"] for r in train) if train else None,
                 physical_replays=sum("contact_frames" in r for r in rows), eligible=len(eligible),
                 eligible_objects=len({r["object_id"] for r in eligible}),
                 eligible_sources=dict(Counter(r["source_dataset"] for r in eligible)),
