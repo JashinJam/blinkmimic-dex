@@ -8,18 +8,33 @@ from .rotations import mm3, mv3, so3_exp, so3_log
 WRIST_DIM = 6
 WRIST_TRANSLATION = 0.02
 WRIST_ROTATION = 0.1745
-WRIST_TRANSLATION_STEP = 0.005
-WRIST_ROTATION_STEP = 0.05235987755982989  # 3 degrees
+WRIST_TRANSLATION_STEP = 0.002
+WRIST_ROTATION_STEP = 0.0174532925  # one degree
 
 
-def wrist_residual(logits, previous):
+def wrist_residual(logits, previous, ema=1.0):
     """Apply total and per-step limits to each wrist component, in metres and radians."""
     previous_p, previous_r = previous.split(3, dim=-1)
     desired_p, desired_r = logits.tanh().split(3, dim=-1)
-    p = previous_p + (WRIST_TRANSLATION * desired_p - previous_p).clamp(-WRIST_TRANSLATION_STEP, WRIST_TRANSLATION_STEP)
-    r = previous_r + (WRIST_ROTATION * desired_r - previous_r).clamp(-WRIST_ROTATION_STEP, WRIST_ROTATION_STEP)
+    dp = ema * (WRIST_TRANSLATION * desired_p - previous_p)
+    dr = ema * (WRIST_ROTATION * desired_r - previous_r)
+    p = previous_p + dp.clamp(-WRIST_TRANSLATION_STEP, WRIST_TRANSLATION_STEP)
+    r = previous_r + dr.clamp(-WRIST_ROTATION_STEP, WRIST_ROTATION_STEP)
     return torch.cat((p.clamp(-WRIST_TRANSLATION, WRIST_TRANSLATION),
                       r.clamp(-WRIST_ROTATION, WRIST_ROTATION)), dim=-1)
+
+
+def dex_raw_residual(action: torch.Tensor, scale: float, clip: float) -> torch.Tensor:
+    return torch.clamp(scale * torch.tanh(action), -clip, clip)
+
+
+def filtered_dex_action(logits, previous, scale, clip, ema):
+    """Executed wrist-first residual, including the fingers' shared filter state."""
+    wrist = wrist_residual(logits[..., :WRIST_DIM], previous[..., :WRIST_DIM], ema)
+    old_fingers = previous[..., WRIST_DIM:]
+    raw = dex_raw_residual(logits[..., WRIST_DIM:], scale, clip)
+    fingers = old_fingers + ema * (raw - old_fingers)
+    return torch.cat((wrist, fingers), dim=-1)
 
 
 def normalize_wrist_delta(delta):

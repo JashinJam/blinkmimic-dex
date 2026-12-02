@@ -287,11 +287,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from blinkmimic.actions import WRIST_DIM, fixed_wrist, wrist_residual, wrist_target
+from blinkmimic.actions import WRIST_DIM, fixed_wrist, wrist_target
 from blinkmimic.buffer import ReplayBuffer, assert_frame_indices
 from blinkmimic.dr import XiLayout
 from blinkmimic.env import (
-    PHYSICS_DT, TACTILE_DIM, TrackingSim, dex_raw_residual, make_sim, resolve_context_mjcfs, resolve_object_mjcfs,
+    PHYSICS_DT, TACTILE_DIM, TrackingSim, make_sim, resolve_context_mjcfs, resolve_object_mjcfs,
 )
 from blinkmimic.kinematics import Kinematics
 from blinkmimic.mdp import MDP, RewardCfg, flashdex_object_error_features, flashdex_object_features, inv_dim, unflatten_state
@@ -306,7 +306,8 @@ from blinkmimic.mdp import flatten_state
 from blinkmimic.robot import get_robot
 from blinkmimic.sensing import ObsPipeline
 from blinkmimic.training_context import (
-    finger_pd_target, normalized_model_error, object_error_floor, open_training_log, rollout_horizon, scene_context_table,
+    StageTimings, finger_pd_target, imagined_action, normalized_model_error, object_error_floor, open_training_log, rollout_horizon,
+    scene_context_table,
 )
 
 torch.backends.cuda.matmul.allow_tf32 = True
@@ -323,8 +324,9 @@ if args.goal_frames is None:
 if args.goal_frames <= 0:
     parser.error("--goal_frames must be positive")
 args.reference_layout = "past_frames_3d_v4"
-if args.wrist_residual and (not robot.kinematic_root or args.action_mode != "dex_residual" or args.action_residual_ema != 1.0):
-    raise ValueError("--wrist_residual requires a kinematic root, --action_mode dex_residual and --action_residual_ema 1")
+if args.wrist_residual and (not robot.kinematic_root or args.action_mode != "dex_residual"):
+    raise ValueError("--wrist_residual requires a kinematic root and --action_mode dex_residual")
+args.pi_object_velocity_tanh = args.pi_object_state
 kin = Kinematics(robot, dev)
 motion = MotionLib.from_dir(args.motion_dir or robot.motion_dir, robot, kin, dev, causal_goal=args.causal_goal)
 object_mjcfs = resolve_object_mjcfs(args.object_mjcf_dir, motion.clip_object_ids, args.dynamic_object)
@@ -546,14 +548,8 @@ def _wm_err(S_hat, O_hat, s1, O1, mask):
 
 def _imag_action(o_hist, g, a_prev, context, object_hist):
     logits = pi(o_hist, g, context=context, object_hist=object_hist)
-    if args.wrist_residual:
-        wrist = wrist_residual(logits[..., :WRIST_DIM], a_prev[..., :WRIST_DIM])
-        fingers = dex_raw_residual(logits[..., WRIST_DIM:], args.action_residual_scale, args.action_residual_clip)
-        return torch.cat((wrist, fingers), dim=-1), logits
-    if args.action_mode == "dex_residual":
-        # Replay trains the model on bounded radians. Policy outputs are logits.
-        return dex_raw_residual(logits, args.action_residual_scale, args.action_residual_clip), logits
-    return logits, logits
+    return imagined_action(logits, a_prev, args.action_mode, args.wrist_residual, args.action_residual_scale,
+                           args.action_residual_clip, args.action_residual_ema), logits
 
 
 def _imag_step(S, O, o_hist, a_prev, f, xi, xi_n, g, context=None, object_hist=None):
@@ -1274,6 +1270,8 @@ def eprobe_finish(it, lead, t0, fail_f):
 
 REWARD_TERM_NAMES = (("track", "object_pose", "object_rel", "action_rate", "joint_limit") if args.object_pose_mix else
                      ("wuji_object_pose", "wuji_hand_object", "wuji_hand_tracking", "wuji_action_smooth"))
+if args.reward_profile == "wuji_v1" and args.wrist_residual:
+    REWARD_TERM_NAMES += ("wuji_wrist_rate", "wuji_finger_rate", "wuji_residual_magnitude")
 stats = {"r": [], "ep_len": [], "ep_ret": [], "term": [], "task_fail": [], "done": []}
 if args.reward_term_log:
     stats.update({name: [] for name in REWARD_TERM_NAMES})
@@ -1294,7 +1292,8 @@ header = ("iteration,wall_h,sim_steps,wm_loss,wm_err8,pi_loss,v_loss,imag_rew,pi
           ",pi_lr,pi_mult,nonfinite" + (",tactile_aux_loss" if args.tactile_gru else "")
           + (",finger_sat" if args.wrist_residual else "")
           + ("," + ",".join(REWARD_TERM_NAMES) if args.reward_term_log else "")
-          + ",horizon,imag_gap" + (",wm_obj_mm" if OBJECT_STATE_DIM else ""))  # fmt: skip
+          + ",horizon,imag_gap" + (",wm_obj_mm" if OBJECT_STATE_DIM else "")
+          + "," + ",".join(StageTimings.fields))  # fmt: skip
 log_f = open_training_log(log_path, start_it, header)
 with open(log_path) as log_reader:
     log_header = log_reader.readline().strip().split(",")
@@ -1316,6 +1315,7 @@ def _save_atomic(obj, path):
 t_start = time.time() - wall_offset
 next_ckpt_s = wall_offset + args.ckpt_minutes * 60
 t_log = time.time()
+stage_timings = StageTimings(dev)
 step_acc = 0.0
 agg = {"wm": [], "wm8": [], "obj_mm_sum": [], "obj_mm_count": [],
        "pi": [], "v": [], "ir": [], "gn": [], "surv": [], "aux": [], "sat": []}
@@ -1357,7 +1357,9 @@ for it in range(start_it, args.iterations):
         eprobe_burst(it)
     if args.eprobe_async:
         eprobe_async_tick(launch=True)
+    collect_start = stage_timings.mark()
     collect(n, stats)
+    wm_start = stage_timings.mark()
     if args.wm_failure_frac:
         failure_starts = buffer.failure_window_starts(args.wm_window, args.wm_failure_horizon)
     for _ in range(args.wm_batches):
@@ -1366,6 +1368,7 @@ for it in range(start_it, args.iterations):
             agg["obj_mm_sum"].append(obj_mm_sum)
             agg["obj_mm_count"].append(obj_mm_count)
     agg["wm"].append(l), agg["wm8"].append(e8)
+    pi_start = stage_timings.mark()
     if it == args.wm_only_iters and args.critic_warmup_iters:
         print(f"critic-only warmup starts at iteration {it + 1}", flush=True)
     if it == policy_start:
@@ -1380,6 +1383,7 @@ for it in range(start_it, args.iterations):
             pi_avg.n_averaged += 1  # ema_update (and a graph replay) does not advance the host-side counter
         agg["pi"].append(pl), agg["v"].append(vl), agg["ir"].append(ir), agg["gn"].append(gn), agg["surv"].append(surv), agg["aux"].append(aux)
         agg["sat"].append(sat)
+    stage_timings.add(collect_start, wm_start, pi_start, stage_timings.mark())
     if (iteration % args.log_every == 0 or next_horizon != horizon or
             iteration in (args.wm_only_iters, policy_start, args.iterations)):
         mean = lambda x: float(sum(float(v) for v in x) / max(len(x), 1))  # noqa: E731
@@ -1409,6 +1413,10 @@ for it in range(start_it, args.iterations):
             obj_mm = float(sums / count.clamp_min(1))
             extra.append(obj_mm)
             obj_mm_text = f" wm_obj_mm {obj_mm:.3f}"
+        times_ms = stage_timings.mean_ms()
+        if "collect_ms" in log_header:
+            extra.extend(times_ms)
+        timing_text = " ".join(f"{name} {value:.1f}" for name, value in zip(StageTimings.fields, times_ms))
         log_f.write(",".join(f"{x:.6g}" if isinstance(x, float) else str(x) for x in row + extra) + "\n")
         deadline = args.lr_decay_by > 0 and it + 1 >= args.lr_decay_by
         if args.lr_decay_ret > 0 and DECAY_AT[0] is None and (row[12] >= args.lr_decay_ret or deadline):
@@ -1419,7 +1427,7 @@ for it in range(start_it, args.iterations):
         aux_text = f" aux {mean(agg['aux']):.4f}" if args.tactile_gru else ""
         gap_text = f"{imag_gap:+.3f}" if agg["ir"] else "n/a"
         print(f"it {it + 1} | H={horizon} | {wall_h:.3f} h | wm {row[3]:.4f} e8 {row[4]:.4f}{obj_mm_text} | pi {row[5]:.3f} v {row[6]:.4f} imag_r {row[7]:.3f} surv {row[9]:.3f}{aux_text} "
-              f"| sim_r {row[10]:.3f} imag_gap {gap_text} ep_len {row[11]:.1f} ep_ret {row[12]:.3f} term {term_frac:.2f} task_fail {task_fail_frac:.2f} | {ips:.2f} it/s", flush=True)  # fmt: skip
+              f"| sim_r {row[10]:.3f} imag_gap {gap_text} ep_len {row[11]:.1f} ep_ret {row[12]:.3f} term {term_frac:.2f} task_fail {task_fail_frac:.2f} | {ips:.2f} it/s | {timing_text}", flush=True)  # fmt: skip
         stats = {k: [] for k in stats}
         agg = {k: [] for k in agg}
     wall = time.time() - t_start

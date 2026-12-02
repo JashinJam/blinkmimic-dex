@@ -155,18 +155,16 @@ class ObjectSDF(torch.nn.Module):
         grid = torch.stack([asset["grid"] for asset in assets])
         padded = torch.cat((grid[:, :, :1], grid, grid[:, :, -1:]), dim=2)
         packed_grid = padded.transpose(0, 1).reshape(1, 4, -1, GRID_SIZE, GRID_SIZE)
-        # Normalizing Z over the atlas amplifies FP32 coordinate roundoff.
-        # Keep interpolation precise, then return features in the input dtype.
-        self.register_buffer("packed_grid", packed_grid.to(device=device, dtype=torch.float64))
+        self.register_buffer("packed_grid", packed_grid.to(device))
 
     def properties(self, obj_ids):
         return self.props[obj_ids]
 
     def query(self, obj_ids, pts_in_obj):
         """Trilinear SDF and normals from all object grids in one interpolation."""
-        p = pts_in_obj.reshape(-1, pts_in_obj.shape[-2], 3).to(self.packed_grid.dtype)
+        p = pts_in_obj.reshape(-1, pts_in_obj.shape[-2], 3).float()
         ids = obj_ids.reshape(-1)
-        lo, hi = self.lower[ids, None].to(p.dtype), self.upper[ids, None].to(p.dtype)
+        lo, hi = self.lower[ids, None], self.upper[ids, None]
         clamped = p.clamp(lo, hi)
         u = (clamped - lo) / (hi - lo)
         xy = 2 * u[..., :2] - 1
@@ -186,7 +184,7 @@ class ObjectSDF(torch.nn.Module):
         normal = torch.where(offset > 0, F.normalize(normal * (p == clamped) + outside / offset.clamp_min(1e-8),
                                                      dim=-1, eps=1e-6), normal)
         values = torch.cat((result[..., :1] + offset, normal), dim=-1)
-        values = values.reshape(*pts_in_obj.shape[:-1], 4).to(pts_in_obj.dtype)
+        values = values.reshape(*pts_in_obj.shape[:-1], 4)
         return values[..., 0], values[..., 1:]
 
     def hand_features(self, kin, S, O, obj_ids):

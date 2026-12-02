@@ -24,7 +24,7 @@ from mjlab.sim import MujocoCfg, Simulation, SimulationCfg
 from mjlab.terrains import TerrainEntityCfg
 from mjlab.utils.spec_config import CollisionCfg
 
-from .actions import WRIST_DIM, fixed_wrist, wrist_residual, wrist_target
+from .actions import WRIST_DIM, dex_raw_residual, filtered_dex_action, fixed_wrist, wrist_target
 from .dr import DomainRandomizer, XiLayout
 from .mdp import MAX_STEP_REWARD, MDP, flatten_state
 from .motion import CONTROL_DT, OBJECT_POSE_GOAL_DIM, HumanCommandAnchor, MotionLib
@@ -66,11 +66,6 @@ EntityData.clear_state, Simulation.reset = _clear_state, _sim_reset
 DECIMATION = 4  # 4 physics substeps of 5 ms per 50 Hz control step
 PHYSICS_DT = CONTROL_DT / DECIMATION
 TACTILE_DIM = 6  # palm, thumb, index, middle, ring, pinky contact channels
-
-
-def dex_raw_residual(action: torch.Tensor, scale: float, clip: float) -> torch.Tensor:
-    """Map policy logits to the unfiltered radian residual stored in replay."""
-    return torch.clamp(scale * torch.tanh(action), -clip, clip)
 
 
 def _object_cfg(path: str, dynamic: bool) -> EntityCfg:
@@ -367,8 +362,8 @@ class TrackingSim:
         if not 0.0 <= self.residual_ema <= 1.0:
             raise ValueError("residual_ema must be in [0, 1]")
         self.wrist_residual = mdp.wrist_residual
-        if self.wrist_residual and (not robot.kinematic_root or action_mode != "dex_residual" or residual_ema != 1.0):
-            raise ValueError("wrist residual requires a kinematic root, dex_residual and residual_ema=1")
+        if self.wrist_residual and (not robot.kinematic_root or action_mode != "dex_residual"):
+            raise ValueError("wrist residual requires a kinematic root and dex_residual")
         self.residual_prev = torch.zeros(self.N, self.J, device=dev)
         self._dbg_action = False
 
@@ -619,12 +614,12 @@ class TrackingSim:
         """``gate`` (reset_masked): a 0-dim bool; the running average bin_w_avg only advances where it is true (the
         eager reset samples only when an episode ended)."""
         m = self.motion
-        soft = torch.softmax(-25.0 * self.bin_G / self.G_max, 0)
+        soft = torch.softmax(-5.0 * self.bin_G / self.G_max, 0)
         if gate is None:
             self.bin_w_avg.mul_(0.999).add_(0.001 * soft)
         else:
             self.bin_w_avg.copy_(torch.where(gate, self.bin_w_avg * 0.999 + 0.001 * soft, self.bin_w_avg))
-        probs = 0.5 / m.num_bins + 0.4 * soft + 0.1 * self.bin_w_avg / self.bin_w_avg.sum()
+        probs = 0.7 / m.num_bins + 0.25 * soft + 0.05 * self.bin_w_avg / self.bin_w_avg.sum()
         if self.fail_reset > 0:
             fail = torch.zeros_like(self.bin_fail).index_add_(0, self.bin_prev, self.bin_fail)
             fail = fail / fail.sum().clamp(min=1e-6)
@@ -897,7 +892,8 @@ class TrackingSim:
         ep_step = self.ep_step.clone()
         legacy_wrist = None
         if self.wrist_residual:
-            wrist = wrist_residual(a[..., :WRIST_DIM], a_prev[..., :WRIST_DIM])
+            act = filtered_dex_action(a, a_prev, self.residual_scale, self.residual_clip, self.residual_ema)
+            wrist = act[..., :WRIST_DIM]
             if human_wrist:
                 # A live human command must already be available when the action is chosen.
                 reference = self.motion.command_root(f, self.human_anchor)
@@ -923,13 +919,16 @@ class TrackingSim:
             self._write_wrist(start_p, start_quat, wrist_v, wrist_w)
         if self.action_mode == "dex_residual":
             fingers = a[..., WRIST_DIM:] if self.wrist_residual else a
-            raw = dex_raw_residual(fingers, self.residual_scale, self.residual_clip)
-            residual = self.residual_ema * raw + (1.0 - self.residual_ema) * self.residual_prev
+            if self.wrist_residual:
+                residual = act[..., WRIST_DIM:]
+            else:
+                act = dex_raw_residual(fingers, self.residual_scale, self.residual_clip)
+                residual = self.residual_ema * act + (1.0 - self.residual_ema) * self.residual_prev
             q_ref = self.motion.command_joints(f, self.human_anchor)
             target = q_ref + residual
-            act = torch.cat((wrist, residual), dim=-1) if self.wrist_residual else raw
             if os.environ.get("BLINKMIMIC_DEBUG_ACTION") == "1" and not self._dbg_action:
                 self._dbg_action = True
+                raw = dex_raw_residual(fingers, self.residual_scale, self.residual_clip)
                 rate = float(((act - a_prev) ** 2).sum(-1).mean())
                 print(f"[action] q_ref[0,:4]={q_ref[0, :4].tolist()} raw={raw[0, :4].tolist()} "
                       f"residual={residual[0, :4].tolist()} target={target[0, :4].tolist()} "
@@ -1026,7 +1025,7 @@ class TrackingSim:
         self.f = f1
         self.ep_step = ep_step + 1
         self.a_prev = act.clone()
-        if self.action_mode == "dex_residual":
+        if self.action_mode == "dex_residual" and not self.wrist_residual:
             self.residual_prev = residual
         return out
 

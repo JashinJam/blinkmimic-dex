@@ -10,7 +10,7 @@ from dataclasses import dataclass
 
 import torch
 
-from .actions import WRIST_DIM, normalize_wrist_delta
+from .actions import WRIST_DIM, WRIST_ROTATION, WRIST_ROTATION_STEP, WRIST_TRANSLATION, WRIST_TRANSLATION_STEP, normalize_wrist_delta
 from .kinematics import Kinematics
 from .motion import CONTROL_DT, MotionLib
 from .rotations import mat_to_6d, mm3, mv3, quat_to_mat, mat_to_quat, rot_angle_sq, so3_exp, so3_log, yaw_mat
@@ -39,6 +39,22 @@ CONTACT_Z = 0.045  # ankle-roll link origin height below which a foot counts as 
 MAX_STEP_REWARD = (4 * 1.0 + 2 * 0.5) * CONTROL_DT
 
 
+def wuji_object_rot_score(angle_sq: torch.Tensor, rot_std: float) -> torch.Tensor:
+    scale_sq = rot_std**2
+    return 0.7 * torch.exp(-angle_sq / scale_sq) + 0.3 * torch.exp(-angle_sq / (16 * scale_sq))
+
+
+def wuji_wrist_finger_costs(a, previous):
+    dp, dr, df = (a - previous).split((3, 3, a.shape[-1] - WRIST_DIM), dim=-1)
+    wrist_rate = 0.5 * ((dp / WRIST_TRANSLATION_STEP).square().mean(-1)
+                        + (dr / WRIST_ROTATION_STEP).square().mean(-1))
+    finger_rate = (df / 0.05).square().mean(-1)
+    magnitude = (0.5 * (a[..., :3] / WRIST_TRANSLATION).square().mean(-1)
+                 + 0.5 * (a[..., 3:6] / WRIST_ROTATION).square().mean(-1)
+                 + (a[..., WRIST_DIM:] / 0.5).square().mean(-1))
+    return wrist_rate, finger_rate, magnitude
+
+
 @dataclass
 class RewardCfg:
     # ``blinkmimic`` is the released analytic reward. ``wuji_v1`` is an
@@ -61,8 +77,8 @@ class RewardCfg:
     soft_limit_factor: float = 0.9
     term_height: float = 0.25
     term_tilt: float = 0.8
-    wuji_object_pose_weight: float = 0.4
-    wuji_hand_object_weight: float = 0.4
+    wuji_object_pose_weight: float = 0.5
+    wuji_hand_object_weight: float = 0.3
     wuji_hand_tracking_weight: float = 0.2
     wuji_action_smooth_weight: float = -0.05
     wuji_object_pos_std: float = 0.03
@@ -80,20 +96,25 @@ def flatten_state(S) -> torch.Tensor:
     return torch.cat((p, mat_to_quat(R), v, w, q, qd), -1)
 
 
-def flashdex_object_features(object_state: torch.Tensor) -> torch.Tensor:
+def flashdex_object_features(object_state: torch.Tensor, *, limit_velocity: bool = True) -> torch.Tensor:
     """Convert the training object slot to FlashDex's privileged observation layout.
 
     BlinkMimic stores relative position, rotation vector, relative linear velocity,
     relative angular velocity, and an active mask. FlashDex exposes position,
     quaternion, linear velocity, and angular velocity in the current wrist frame.
+    Limit the velocity channels of new O2 policies smoothly; legacy checkpoints
+    can still use their original normalization.
     The active mask is omitted because BlinkMimic selects one active object per env.
     """
     if object_state.shape[-1] != 13:
         raise ValueError(f"expected 13-dimensional object state, got {object_state.shape[-1]}")
+    velocity = object_state[..., 6:12]
+    if limit_velocity:
+        velocity = torch.cat((velocity[..., :3].tanh(), (velocity[..., 3:] / 5.0).tanh()), dim=-1)
     return torch.cat((
         object_state[..., :3],
         mat_to_quat(so3_exp(object_state[..., 3:6])),
-        object_state[..., 6:12],
+        velocity,
     ), -1)
 
 
@@ -252,10 +273,8 @@ class MDP:
             e_obj_rot = rot_angle_sq(cur_obj_R, m.object_R[f])
             pos_scale_sq = c.wuji_object_pos_std**2
             r_obj_pos = 0.7 * torch.exp(-e_obj_pos / pos_scale_sq) + 0.3 * torch.exp(-e_obj_pos / (25 * pos_scale_sq))
-            r_obj_pose = 0.5 * (
-                r_obj_pos
-                + torch.exp(-e_obj_rot / c.wuji_object_rot_std**2)
-            )
+            r_obj_rot = wuji_object_rot_score(e_obj_rot, c.wuji_object_rot_std)
+            r_obj_pose = 0.5 * (r_obj_pos + r_obj_rot)
 
             # Hand/object relation is measured in each frame's root coordinates,
             # which removes global translation while retaining the grasp geometry.
@@ -273,12 +292,16 @@ class MDP:
             # used by the BlinkMimic reward, with the 8 cm keypoint scale used by MT.
             e_hand_track = ((ref_bp[..., 1:, :] - bp[..., 1:, :]) ** 2).sum(-1).mean(-1)
             r_hand_track = torch.exp(-e_hand_track / c.wuji_hand_tracking_std**2)
-            r_smooth = action_delta.square().mean(-1)
+            if self.wrist_residual:
+                wrist_rate, finger_rate, magnitude = wuji_wrist_finger_costs(a, a_prev)
+                smooth_cost = 0.12 * wrist_rate + 0.08 * finger_rate + 0.015 * magnitude
+            else:
+                smooth_cost = -c.wuji_action_smooth_weight * action_delta.square().mean(-1)
             r = (
                 c.wuji_object_pose_weight * r_obj_pose
                 + c.wuji_hand_object_weight * r_hand_object
                 + c.wuji_hand_tracking_weight * r_hand_track
-                + c.wuji_action_smooth_weight * r_smooth
+                - smooth_cost
             ) * c.wuji_reward_scale * CONTROL_DT
         else:
             r = (r_track + c.w_action_rate * r_rate + c.w_joint_limit * r_lim) * CONTROL_DT
@@ -351,8 +374,10 @@ class MDP:
                     "wuji_object_pose": r_obj_pose,
                     "wuji_hand_object": r_hand_object,
                     "wuji_hand_tracking": r_hand_track,
-                    "wuji_action_smooth": r_smooth,
+                    "wuji_action_smooth": smooth_cost if self.wrist_residual else action_delta.square().mean(-1),
                 })
+                if self.wrist_residual:
+                    out.update(wuji_wrist_rate=wrist_rate, wuji_finger_rate=finger_rate, wuji_residual_magnitude=magnitude)
             return r, out
         return r
 

@@ -64,7 +64,7 @@ parser.add_argument("--wrist_residual", action="store_true",
                     help="use the checkpoint's 28-dimensional wrist-first residual action")
 parser.add_argument("--action_residual_scale", type=float, default=0.5)
 parser.add_argument("--action_residual_clip", type=float, default=0.6)
-parser.add_argument("--action_residual_ema", type=float, default=0.5)
+parser.add_argument("--action_residual_ema", type=float, default=None, help="default to the checkpoint's EMA")
 args = parser.parse_args()
 if args.zero_residual and (args.ckpt or args.watch or args.live_policy or args.action_mode != "dex_residual"):
     parser.error("--zero_residual is a standalone dex_residual evaluation")
@@ -153,6 +153,11 @@ def evaluate(env: TrackingSim, ck: dict | None, record: str | None = None) -> di
     }
     if bool(a_.get("wrist_residual", False)) != args.wrist_residual:
         raise ValueError("checkpoint and evaluation must use the same --wrist_residual setting")
+    if ck is not None and a_.get("action_residual_ema") is not None:
+        trained_ema = float(a_["action_residual_ema"])
+        if args.action_residual_ema is not None and args.action_residual_ema != trained_ema:
+            raise ValueError("checkpoint and evaluation must use the same action residual EMA")
+        env.residual_ema = trained_ema
     commands = motion.human_commands
     if a_.get("human_command_sha256") and commands is None:
         raise ValueError("this checkpoint requires --human_command_dir")
@@ -179,6 +184,7 @@ def evaluate(env: TrackingSim, ck: dict | None, record: str | None = None) -> di
         raise ValueError("checkpoint and evaluation must use the same reference history length")
     tactile = bool(a_.get("tactile_gru", False))
     privileged_object = bool(a_.get("pi_object_state", False))
+    limit_object_velocity = bool(a_.get("pi_object_velocity_tanh", False))
     privileged_error = bool(a_.get("pi_object_error", False))
     privileged_object = privileged_object or privileged_error
     tactile_z_dim = int(a_.get("tactile_z_dim", 32))
@@ -231,6 +237,13 @@ def evaluate(env: TrackingSim, ck: dict | None, record: str | None = None) -> di
     object_rot_sum = torch.zeros(N, device=dev)
     tip_sum = torch.zeros(N, device=dev)
     keypoint_sum = torch.zeros(N, device=dev)
+    contact_frames = torch.zeros(N, device=dev)
+    jitter_count = torch.zeros(N, device=dev)
+    wrist_d2_sum = torch.zeros(N, device=dev)
+    finger_d2_sum = torch.zeros(N, device=dev)
+    initial = env.state()
+    previous_p, previous_q = initial[0].clone(), initial[4].clone()
+    previous_dp, previous_dq = torch.zeros_like(previous_p), torch.zeros_like(previous_q)
     if record and dynamic_object_eval:
         traj["object_pos_error"] = []
         traj["object_rot_error"] = []
@@ -253,6 +266,16 @@ def evaluate(env: TrackingSim, ck: dict | None, record: str | None = None) -> di
         """Accumulate post-grace clip means and the separate 20 cm early-failure flag."""
         frames = frames.clamp(max=motion.num_frames - 1)
         valid = alive & (step_index >= args.mt_grace_steps)
+        dp, dq = S[0] - previous_p, S[4] - previous_q
+        jitter_valid = alive & (step_index >= 2)
+        wrist_d2_sum.add_(torch.where(jitter_valid, (dp - previous_dp).norm(dim=-1), 0.0))
+        finger_d2_sum.add_(torch.where(jitter_valid, (dq - previous_dq).abs().mean(dim=-1), 0.0))
+        jitter_count.add_(jitter_valid)
+        mask = alive.unsqueeze(-1)
+        previous_p.copy_(torch.where(mask, S[0], previous_p))
+        previous_q.copy_(torch.where(mask, S[4], previous_q))
+        previous_dp.copy_(torch.where(mask, dp, previous_dp))
+        previous_dq.copy_(torch.where(mask, dq, previous_dq))
         if dynamic_object_eval:
             object_q = active_object_q()
             ref_object_p = motion.object_p[frames] + env.scene.env_origins
@@ -300,7 +323,8 @@ def evaluate(env: TrackingSim, ck: dict | None, record: str | None = None) -> di
                 context = pi.encode_context(torch.cat((hist, tactile_hist), -1))[0]
             if privileged_object:
                 raw_obj = env.object_state()
-                obj = flashdex_object_error_features(S, raw_obj, env.f, motion) if privileged_error else flashdex_object_features(raw_obj)
+                obj = (flashdex_object_error_features(S, raw_obj, env.f, motion) if privileged_error
+                       else flashdex_object_features(raw_obj, limit_velocity=limit_object_velocity))
                 object_hist = obj.unsqueeze(1).repeat(1, Hh, 1) if object_hist is None else torch.cat((object_hist[:, 1:], obj.unsqueeze(1)), 1)
             a = pi(hist, env.command_goal(K), context=context, object_hist=object_hist)
         alive = ~env.done_eval.clone()
@@ -311,6 +335,8 @@ def evaluate(env: TrackingSim, ck: dict | None, record: str | None = None) -> di
             if dynamic_object_eval:
                 traj["object_q"].append(active_object_q().cpu())
         out = env.step(a)
+        if dynamic_object_eval:
+            contact_frames.add_(alive & out["tactile1"].bool().any(dim=-1))
         ret += torch.where(alive, out["r"], 0.0)
         steps += alive.float()
         # Include the final post-step state, which has no subsequent loop iteration.
@@ -339,12 +365,19 @@ def evaluate(env: TrackingSim, ck: dict | None, record: str | None = None) -> di
     mt_c = mt_ok.view(args.repeats, C).float().mean(0)
     obj_c = object_ok.view(args.repeats, C).float().mean(0)
     early_steps_c = first_object_early_step.view(args.repeats, C)
+    wrist_d2_mm = (wrist_d2_sum / jitter_count.clamp_min(1)) * 1000
+    finger_d2_deg = torch.rad2deg(finger_d2_sum / jitter_count.clamp_min(1))
+    hand_contact_frac = contact_frames / (clip_len - 1).clamp_min(1)
     clip_metrics = {
         motion.names[i]: {
             "object_pos_m": float(object_pos_mean.view(args.repeats, C)[:, i].mean().item()),
             "object_rot_deg": float(torch.rad2deg(object_rot_mean.view(args.repeats, C)[:, i]).mean().item()),
             "tip_m": float(tip_mean.view(args.repeats, C)[:, i].mean().item()),
             "keypoint_m": float(keypoint_mean.view(args.repeats, C)[:, i].mean().item()),
+            "wrist_d2_mm": float(wrist_d2_mm.view(args.repeats, C)[:, i].mean().item()),
+            "finger_d2_deg": float(finger_d2_deg.view(args.repeats, C)[:, i].mean().item()),
+            "contact_frames": int(contact_frames.view(args.repeats, C)[:, i].min().item()),
+            "hand_contact_frac": float(hand_contact_frac.view(args.repeats, C)[:, i].mean().item()),
             "mt_rate": float(mt_c[i].item()),
             "mt_obj_rate": float(obj_c[i].item()),
             "early_fail": bool(object_early_failed.view(args.repeats, C)[:, i].any().item()),
@@ -363,6 +396,8 @@ def evaluate(env: TrackingSim, ck: dict | None, record: str | None = None) -> di
         "mt_grace_steps": args.mt_grace_steps,
         "norm_return": norm.mean().item(),
         "norm_return_framew": (ret.sum() / ((clip_len - 1).sum() * MAX_STEP_REWARD)).item(),
+        "wrist_d2_mm": wrist_d2_mm.mean().item(),
+        "finger_d2_deg": finger_d2_deg.mean().item(),
         # Backward-compatible fields: these are tracking-only and do not imply task success.
         "n_failed": int(env.failed_eval.sum().item()),
         "fail_rate": env.failed_eval.float().mean().item(),
@@ -407,7 +442,8 @@ env = TrackingSim(sim_cfg, N, robot, motion, mdp, dev, eval_mode=True, randomize
                   object_mjcf=args.object_mjcf, dynamic_object=args.dynamic_object, object_mjcfs=object_mjcfs,
                   object_ref_velocity=args.object_ref_velocity,
                   action_mode=args.action_mode, residual_scale=args.action_residual_scale,
-                  residual_clip=args.action_residual_clip, residual_ema=args.action_residual_ema,
+                  residual_clip=args.action_residual_clip,
+                  residual_ema=0.5 if args.action_residual_ema is None else args.action_residual_ema,
                   context_mjcfs=context_mjcfs, human_command_anchor=args.human_command_anchor)
 if args.zero_residual:
     res = evaluate(env, None, args.record)
@@ -424,11 +460,14 @@ if args.ckpt:
 out_csv = os.path.join(args.run_dir, "strict_eval.csv")
 done = set()
 if os.path.exists(out_csv):
-    done = {int(l.split(",")[0]) for l in open(out_csv).read().strip().splitlines()[1:]}
+    with open(out_csv) as stream:
+        include_jitter = "wrist_d2_mm" in stream.readline().split(",")
+        done = {int(line.split(",")[0]) for line in stream if line.strip()}
 else:
+    include_jitter = True
     open(out_csv, "w").write(
         "iteration,train_wall_h,saved_at,eval_at,norm_return,norm_return_framew,n_failed,n_task_failed,"
-        "task_success_rate,sr_mt,sr_mt_obj,failed,task_failed,object_early_failed\n"
+        "task_success_rate,sr_mt,sr_mt_obj,failed,task_failed,object_early_failed,wrist_d2_mm,finger_d2_deg\n"
     )
 while True:
     ckpts = sorted(glob.glob(os.path.join(args.run_dir, "ckpt_*.pt")))[:: args.every]
@@ -441,7 +480,10 @@ while True:
         line = (f"{it},{ck['wall_time'] / 3600:.4f},{ck['saved_at']},{time.strftime('%Y-%m-%d %H:%M:%S')},"
                 f"{res['norm_return']:.4f},{res['norm_return_framew']:.4f},{res['n_failed']},{res['n_task_failed']},"
                 f"{res['task_success_rate']:.4f},{res['sr_mt']:.4f},{res['sr_mt_obj']:.4f},"
-                f"{'|'.join(res['failed'])},{'|'.join(res['task_failed'])},{'|'.join(res['object_early_failed'])}\n")
+                f"{'|'.join(res['failed'])},{'|'.join(res['task_failed'])},{'|'.join(res['object_early_failed'])}")
+        if include_jitter:
+            line += f",{res['wrist_d2_mm']:.6g},{res['finger_d2_deg']:.6g}"
+        line += "\n"
         open(out_csv, "a").write(line)
         json.dump(res, open(c.replace(".pt", "_eval.json"), "w"), indent=1)
         print(f"[eval] it {it} ({ck['wall_time'] / 3600:.2f} h): norm return {res['norm_return']:.4f}, "

@@ -9,6 +9,7 @@ import unittest
 
 import torch
 
+from blinkmimic.actions import WRIST_ROTATION_STEP, WRIST_TRANSLATION_STEP
 from blinkmimic.dr import XiLayout
 from blinkmimic.env import TrackingSim, make_sim, resolve_context_mjcfs, resolve_object_mjcfs
 from blinkmimic.kinematics import Kinematics
@@ -18,7 +19,7 @@ from blinkmimic.networks import Policy, WorldModel
 from blinkmimic.object_sdf import ObjectSDF, object_world_state
 from blinkmimic.robot import get_robot
 from blinkmimic.rotations import mat_to_6d, mm3, mv3, so3_exp, so3_log
-from blinkmimic.training_context import finger_pd_target, normalized_model_error, object_error_floor
+from blinkmimic.training_context import finger_pd_target, imagined_action, normalized_model_error, object_error_floor
 
 
 class DexAlignmentTest(unittest.TestCase):
@@ -145,6 +146,34 @@ class DexAlignmentTest(unittest.TestCase):
         torch.testing.assert_close(initial_v, m.object_v[frame], atol=1e-5, rtol=0)
         self.assertGreater(initial_v.norm(dim=-1).min().item(), 0)
         print(f"Sharpa reset: max per-axis shift={offsets*1000:.3f} mm, friction={friction.min():.3f}..{friction.max():.3f}, reference object velocity verified")
+
+    def test_sim_and_imagination_share_executed_ema(self):
+        env = TrackingSim(make_sim(self.robot), 2, self.robot, self.motion, self.mdp, "cpu",
+                          eval_mode=True, action_mode="dex_residual", residual_scale=.5,
+                          residual_clip=.6, residual_ema=.4)
+        env.reset(torch.arange(2), self.motion.clip_start[:2])
+        logits = torch.stack((torch.linspace(-1, 1, 28), torch.linspace(-.1, .1, 28)))
+        maximum = 0.
+        for direction in (1, -1, 1, -1):
+            previous = env.a_prev.clone()
+            raw = (logits * direction).requires_grad_()
+            imagined = imagined_action(raw, previous, "dex_residual", True, .5, .6, .4)
+            with torch.no_grad():
+                step = env.step_core(raw)
+            maximum = max(maximum, (step["a"] - imagined).abs().max().item())
+            torch.testing.assert_close(env.a_prev, imagined, atol=1e-7, rtol=0)
+            torch.testing.assert_close(step["a_prev"], previous, atol=0, rtol=0)
+            expected_fingers = previous[:, 6:] + .4 * (.5 * raw[:, 6:].tanh() - previous[:, 6:])
+            torch.testing.assert_close(step["a"][:, 6:], expected_fingers, atol=1e-7, rtol=0)
+            delta = (imagined - previous).abs()
+            self.assertLessEqual(delta[:, :3].max().item(), WRIST_TRANSLATION_STEP + 1e-7)
+            self.assertLessEqual(delta[:, 3:6].max().item(), WRIST_ROTATION_STEP + 1e-7)
+            grad, = torch.autograd.grad(imagined.sum(), raw)
+            self.assertTrue(torch.isfinite(grad).all() and (grad[:, 6:] > 0).all())
+        self.assertLess(maximum, 1e-6)
+        env.reset(torch.arange(2), self.motion.clip_start[:2])
+        self.assertEqual(env.a_prev.abs().max().item(), 0)
+        print(f"env.step_core / imagined_action: max action discrepancy {maximum:.3g}")
 
 
 if __name__ == "__main__":

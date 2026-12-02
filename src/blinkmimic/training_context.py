@@ -1,9 +1,52 @@
 """Context and schedules used by training, independently of the deployed policy."""
 
 import os
+import time
 
 import torch
 from torch.nn.functional import one_hot
+
+from .actions import dex_raw_residual, filtered_dex_action
+
+
+def imagined_action(logits, previous, action_mode, wrist_residual, scale, clip, ema):
+    """Map the Actor output to the replay action parametrization."""
+    if wrist_residual:
+        return filtered_dex_action(logits, previous, scale, clip, ema)
+    if action_mode == "dex_residual":
+        return dex_raw_residual(logits, scale, clip)
+    return logits
+
+
+class StageTimings:
+    """Stage wall times on CPU, or elapsed stream times without per-stage CUDA synchronization."""
+
+    fields = ("collect_ms", "wm_ms", "pi_ms")
+
+    def __init__(self, device):
+        self.cuda = torch.device(device).type == "cuda"
+        self.pending = []
+
+    def mark(self):
+        cpu = time.perf_counter()
+        event = torch.cuda.Event(enable_timing=True) if self.cuda else None
+        if event is not None:
+            event.record()
+        return cpu, event
+
+    def add(self, start, collected, modeled, finished):
+        self.pending.append((start, collected, modeled, finished))
+
+    def mean_ms(self):
+        if self.cuda:
+            self.pending[-1][-1][1].synchronize()
+        totals = [0.0] * len(self.fields)
+        for marks in self.pending:
+            for i, ((t0, e0), (t1, e1)) in enumerate(zip(marks, marks[1:])):
+                totals[i] += e0.elapsed_time(e1) if self.cuda else (t1 - t0) * 1000
+        means = [total / len(self.pending) for total in totals]
+        self.pending.clear()
+        return means
 
 
 def open_training_log(path, start_iteration, header):

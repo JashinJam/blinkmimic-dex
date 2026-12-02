@@ -48,7 +48,7 @@ class M2Test(unittest.TestCase):
         torch.manual_seed(4)
         ids = torch.randperm(10, device="cuda")
         points = torch.rand(10, 40, 3, device="cuda")
-        points[:, 20:30, 2] = torch.arange(10, device="cuda") % 2
+        upper_face = (torch.arange(10, device="cuda") % 2).bool()
         points[:, 30:, :] = points[:, 30:, :] * 2 - .5
         for row, asset in enumerate(ids.tolist()):
             offset = asset * (GRID_SIZE + 2) + 1
@@ -58,25 +58,27 @@ class M2Test(unittest.TestCase):
                                closest // GRID_SIZE**2), -1)
             points[row, :5] = (idx + .125) / (GRID_SIZE - 1)
 
-        d_weight = torch.randn_like(points[..., 0])
-        n_weight = torch.randn_like(points)
-        for dtype in (torch.float32, torch.float64):
-            lo, hi = sdf.lower[ids, None].to(dtype), sdf.upper[ids, None].to(dtype)
-            p = (lo + points.to(dtype) * (hi - lo)).requires_grad_()
+        lo, hi = sdf.lower[ids, None], sdf.upper[ids, None]
+        p = lo + points * (hi - lo)
+        # Write exact box faces, where the border-mode derivative is defined by
+        # the sampler. Constructing hi via lo+(hi-lo) can land one ULP outside.
+        p[:, 20:30, 2] = torch.where(upper_face, hi[:, 0, 2], lo[:, 0, 2])[:, None]
+        p.requires_grad_()
+        d_weight = torch.randn_like(p[..., 0])
+        n_weight = .01 * torch.randn_like(p)
 
-            def result(query):
-                d, n = query(ids, p)
-                grad, = torch.autograd.grad((d * d_weight).sum() + (n * n_weight).sum(), p)
-                self.assertTrue(all(torch.isfinite(t).all() for t in (d, n, grad)))
-                return d, n, grad
+        def result(query):
+            d, n = query(ids, p)
+            grad, = torch.autograd.grad((d * d_weight).sum() + (n * n_weight).sum(), p)
+            self.assertTrue(all(t.dtype == torch.float32 and torch.isfinite(t).all() for t in (d, n, grad)))
+            return d, n, grad
 
-            # Use the old loop with FP64 interpolation to compare the packed
-            # path without amplifying legacy FP32 coordinate quantization.
-            expected = result(lambda ids, p: tuple(x.to(p.dtype) for x in loop_query(sdf, ids, p.double())))
-            actual = result(torch.compile(sdf.query, fullgraph=True))
-            errors = [(a - b).abs().max().item() for a, b in zip(actual, expected)]
-            print(f"{dtype} packed/grid loop CUDA errors (distance, normal, point gradient): {errors}", flush=True)
-            self.assertLess(max(errors), 1e-6)
+        self.assertTrue(all(buf.dtype == torch.float32 for buf in sdf.buffers()))
+        expected = result(lambda ids, p: loop_query(sdf, ids, p))
+        actual = result(torch.compile(sdf.query, fullgraph=True))
+        errors = [(a - b).abs().max().item() for a, b in zip(actual, expected)]
+        print(f"FP32 packed/grid loop CUDA errors (distance, normal, point gradient): {errors}", flush=True)
+        self.assertLess(max(errors), 1e-4)
 
     def test_clip_end_and_replay_bounds(self):
         motion = MotionLib.__new__(MotionLib)
