@@ -10,7 +10,7 @@ from dataclasses import dataclass
 
 import torch
 
-from .actions import WRIST_DIM, WRIST_ROTATION, WRIST_ROTATION_STEP, WRIST_TRANSLATION, WRIST_TRANSLATION_STEP, normalize_wrist_delta
+from .actions import WRIST_DIM, WRIST_ROTATION, WRIST_ROTATION_STEP, WRIST_TRANSLATION, WRIST_TRANSLATION_STEP, normalize_wrist_delta, validate_wrist_limits
 from .kinematics import Kinematics
 from .motion import CONTROL_DT, MotionLib
 from .rotations import mat_to_6d, mm3, mv3, quat_to_mat, mat_to_quat, rot_angle_sq, so3_exp, so3_log, yaw_mat
@@ -44,13 +44,13 @@ def wuji_object_rot_score(angle_sq: torch.Tensor, rot_std: float) -> torch.Tenso
     return 0.7 * torch.exp(-angle_sq / scale_sq) + 0.3 * torch.exp(-angle_sq / (16 * scale_sq))
 
 
-def wuji_wrist_finger_costs(a, previous):
+def wuji_wrist_finger_costs(a, previous, translation_limit=WRIST_TRANSLATION, rotation_limit=WRIST_ROTATION):
     dp, dr, df = (a - previous).split((3, 3, a.shape[-1] - WRIST_DIM), dim=-1)
     wrist_rate = 0.5 * ((dp / WRIST_TRANSLATION_STEP).square().mean(-1)
                         + (dr / WRIST_ROTATION_STEP).square().mean(-1))
     finger_rate = (df / 0.05).square().mean(-1)
-    magnitude = (0.5 * (a[..., :3] / WRIST_TRANSLATION).square().mean(-1)
-                 + 0.5 * (a[..., 3:6] / WRIST_ROTATION).square().mean(-1)
+    magnitude = (0.5 * (a[..., :3] / translation_limit).square().mean(-1)
+                 + 0.5 * (a[..., 3:6] / rotation_limit).square().mean(-1)
                  + (a[..., WRIST_DIM:] / 0.5).square().mean(-1))
     return wrist_rate, finger_rate, magnitude
 
@@ -166,7 +166,9 @@ class MDP:
     def __init__(self, kin: Kinematics, motion: MotionLib, default_q: torch.Tensor, xi_dim: int,
                  sensing: SensingCfg = SensingCfg(), cfg: RewardCfg = RewardCfg(),
                  include_root_position_error: bool = False,
-                 task_object_fail_m: float | None = None, wrist_residual: bool = False):  # fmt: skip
+                 task_object_fail_m: float | None = None, wrist_residual: bool = False,
+                 wrist_translation_limit: float = WRIST_TRANSLATION,
+                 wrist_rotation_limit: float = WRIST_ROTATION):  # fmt: skip
         self.kin, self.motion, self.cfg = kin, motion, cfg
         self.kinematic_root = getattr(kin, "kinematic_root", False)
         self.task_object_fail_m = task_object_fail_m
@@ -177,6 +179,7 @@ class MDP:
         J = default_q.shape[0]
         self.num_j = J
         self.wrist_residual = wrist_residual
+        self.set_wrist_limits(wrist_translation_limit, wrist_rotation_limit)
         self.action_dim = J + WRIST_DIM if wrist_residual else J
         self.include_root_position_error = include_root_position_error
         self.obs_dim, self.xi_dim = obs_dim(J, include_root_position_error, self.action_dim), xi_dim
@@ -187,6 +190,11 @@ class MDP:
         self.obs_scale = obs_scale(J, include_root_position_error, self.action_dim).to(dev)
         # InstantTrack contact reward (training only): tracked-body indices of the feet, set by the trainer
         self.feet: list[int] = []
+
+    def set_wrist_limits(self, translation_limit, rotation_limit):
+        validate_wrist_limits(translation_limit, rotation_limit)
+        self.wrist_translation_limit = translation_limit
+        self.wrist_rotation_limit = rotation_limit
 
     @property
     def full_wrist_reference(self):
@@ -253,7 +261,7 @@ class MDP:
             r_track = r_track * (1.0 - c.object_pose_mix)
         action_delta = a - a_prev
         if self.wrist_residual:
-            action_delta = normalize_wrist_delta(action_delta)
+            action_delta = normalize_wrist_delta(action_delta, self.wrist_translation_limit, self.wrist_rotation_limit)
         r_rate = action_delta.square().sum(-1)
         r_lim = (torch.relu(q - self.soft_hi) + torch.relu(self.soft_lo - q)).sum(-1)
         if c.profile == "wuji_v1":
@@ -293,7 +301,8 @@ class MDP:
             e_hand_track = ((ref_bp[..., 1:, :] - bp[..., 1:, :]) ** 2).sum(-1).mean(-1)
             r_hand_track = torch.exp(-e_hand_track / c.wuji_hand_tracking_std**2)
             if self.wrist_residual:
-                wrist_rate, finger_rate, magnitude = wuji_wrist_finger_costs(a, a_prev)
+                wrist_rate, finger_rate, magnitude = wuji_wrist_finger_costs(
+                    a, a_prev, self.wrist_translation_limit, self.wrist_rotation_limit)
                 smooth_cost = 0.12 * wrist_rate + 0.08 * finger_rate + 0.015 * magnitude
             else:
                 smooth_cost = -c.wuji_action_smooth_weight * action_delta.square().mean(-1)

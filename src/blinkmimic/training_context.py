@@ -6,13 +6,14 @@ import time
 import torch
 from torch.nn.functional import one_hot
 
-from .actions import dex_raw_residual, filtered_dex_action
+from .actions import WRIST_ROTATION, WRIST_TRANSLATION, dex_raw_residual, filtered_dex_action
 
 
-def imagined_action(logits, previous, action_mode, wrist_residual, scale, clip, ema):
+def imagined_action(logits, previous, action_mode, wrist_residual, scale, clip, ema,
+                    translation_limit=WRIST_TRANSLATION, rotation_limit=WRIST_ROTATION):
     """Map the Actor output to the replay action parametrization."""
     if wrist_residual:
-        return filtered_dex_action(logits, previous, scale, clip, ema)
+        return filtered_dex_action(logits, previous, scale, clip, ema, translation_limit, rotation_limit)
     if action_mode == "dex_residual":
         return dex_raw_residual(logits, scale, clip)
     return logits

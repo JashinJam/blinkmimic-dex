@@ -1,0 +1,195 @@
+"""Hard invariants for the Phase 2 causal command path."""
+
+import argparse
+import ast
+import csv
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import mujoco
+import numpy as np
+import torch
+
+from blinkmimic.actions import (
+    WRIST_ROTATION, WRIST_ROTATION_STEP, WRIST_TRANSLATION, WRIST_TRANSLATION_STEP, wrist_step_target,
+)
+from blinkmimic.dr import XiLayout
+from blinkmimic.env import TrackingSim, make_sim, resolve_context_mjcfs, resolve_object_mjcfs
+from blinkmimic.kinematics import Kinematics
+from blinkmimic.mdp import MDP, flashdex_object_features, wuji_wrist_finger_costs
+from blinkmimic.motion import CONTROL_DT, MotionLib
+from blinkmimic.networks import Policy, WorldModel
+from blinkmimic.robot import get_robot
+from blinkmimic.rotations import so3_exp
+from blinkmimic.training_context import finger_pd_target, imagined_action
+from build_spider_o1_commands import fold_commands
+from convert_spider_sharpa import FoldedHand
+
+
+LIMITS = .08, .5236
+
+
+def trainer_functions(namespace):
+    # The CLI runs training at import time. Exercise just its actual transition
+    # and feature functions against small real simulator and model instances.
+    file = Path(__file__).resolve().parents[1]/"src/blinkmimic/train.py"
+    names = {"_imag_action","_model_step","_imag_step","_pd_target","_wm_norm_data"}
+    defs = [node for node in ast.parse(file.read_text()).body
+            if isinstance(node, ast.FunctionDef) and node.name in names]
+    assert len(defs) == len(names)
+    exec(compile(ast.Module(body=defs, type_ignores=[]), str(file), "exec"), namespace)
+    return namespace
+
+
+class O1Tests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        torch.manual_seed(0)
+        cls.robot = get_robot("sharpa")
+        cls.kin = Kinematics(cls.robot, "cpu")
+        with (opts.run/"train_candidates.csv").open(newline="") as stream:
+            cls.source = next(csv.DictReader(stream))
+        cls.file = cls.source["motion_path"]
+        cls.layout = XiLayout(cls.robot, "cpu")
+        cls.motion = cls.make_motion()
+        cls.motion.load_human_commands(opts.run/"train/commands")
+        cls.mdp = MDP(cls.kin, cls.motion, torch.zeros(22), cls.layout.dim, cls.robot.sensing,
+                      include_root_position_error=True, wrist_residual=True,
+                      wrist_translation_limit=LIMITS[0], wrist_rotation_limit=LIMITS[1])
+        objects = resolve_object_mjcfs(str(opts.run/"objects"), cls.motion.clip_object_ids, True)
+        ctx = resolve_context_mjcfs(str(opts.run/"train/context_manifest.csv"), cls.motion.names)
+        cls.env = TrackingSim(make_sim(cls.robot, object_count=len(objects)+len(set(ctx.values()))), 1, cls.robot,
+                              cls.motion, cls.mdp, "cpu", eval_mode=True, dynamic_object=True,
+                              object_mjcfs=objects, context_mjcfs=ctx, object_ref_velocity=True,
+                              action_mode="dex_residual", residual_ema=.4, eval_init_human_command=True)
+
+    @classmethod
+    def make_motion(cls):
+        return MotionLib([cls.file], cls.kin, "cpu", cls.robot.load_motion, causal_goal=True)
+
+    def reset(self):
+        self.env.done_eval.zero_()
+        self.env.failed_eval.zero_()
+        self.env.reset(torch.tensor([0]), self.motion.clip_start)
+        self.env.refresh()
+
+    def test_zero_teacher_leakage(self):
+        pi = Policy(self.mdp.obs_dim, self.motion.goal_dim(5), 28, hist=1, enc_hidden=(32,),
+                    dec_hidden=(32,), object_state_dim=13)
+        self.motion.causal_goal = True
+
+        def run():
+            self.reset()
+            s = self.env.state()
+            torch.testing.assert_close(s[0], self.motion.command_root(self.env.f)[0], rtol=0, atol=1e-7)
+            torch.testing.assert_close(s[4], self.motion.command_joints(self.env.f), rtol=0, atol=0)
+            self.assertEqual(sum(torch.count_nonzero(s[j]).item() for j in (2,3,5)), 0)
+            obs = self.env.observe()
+            goal = self.env.command_goal(5)
+            objects = flashdex_object_features(self.env.object_state()).unsqueeze(1)
+            logits = pi(obs.unsqueeze(1), goal, object_hist=objects)
+            with patch("blinkmimic.env.wrist_step_target", wraps=wrist_step_target) as wrist, patch.object(
+                self.env.robot, "set_joint_position_target", wraps=self.env.robot.set_joint_position_target
+            ) as target:
+                out = self.env.step_core(logits)
+                wrist_values, _ = wrist_step_target(*wrist.call_args.args)
+                return obs, goal, logits, out["a"], target.call_args.args[0], *wrist_values
+
+        with torch.no_grad():
+            baseline = run()
+            teacher_goal = self.motion.goal(self.motion.clip_start, 1, teacher=True).clone()
+            original = self.motion.root_p, self.motion.root_R, self.motion.q
+            try:
+                self.motion.root_p = original[0] + torch.tensor([.3,-.8,.42])
+                self.motion.root_R = so3_exp(torch.tensor([[.9,-.5,.8]])) @ original[1]
+                self.motion.q = original[2] + .8
+                changed = run()
+                self.assertFalse(torch.equal(teacher_goal, self.motion.goal(self.motion.clip_start, 1, teacher=True)))
+            finally:
+                self.motion.root_p, self.motion.root_R, self.motion.q = original
+        self.assertEqual(max((a-b).abs().max().item() for a,b in zip(baseline,changed)), 0.0)
+        print("teacher perturbation: obs, goal, logits, applied residual and actuator targets max diff 0.0")
+
+    def test_zoh_future_perturbation(self):
+        source = mujoco.MjModel.from_xml_path(self.source["source_scene"])
+        with np.load(self.source["kinematic_npz_path"], allow_pickle=False) as archive:
+            qpos = archive["qpos"].copy()
+        hand = FoldedHand.native()
+        frames = int(self.motion.clip_len[0])
+        for cutoff in (0, 3, 4, 11):
+            wrist, q, indices, _ = fold_commands(hand, source, qpos, frames)
+            self.assertTrue(np.all(indices * 4 <= np.arange(frames)))
+            changed = qpos.copy()
+            changed[(cutoff//4)+1:, :28] += .25
+            new_wrist, new_q, _, _ = fold_commands(hand, source, changed, frames)
+            np.testing.assert_array_equal(wrist[:cutoff+1], new_wrist[:cutoff+1])
+            np.testing.assert_array_equal(q[:cutoff+1], new_q[:cutoff+1])
+        print("future source perturbation: ZOH wrist and fingers max diff 0.0, including clock boundaries")
+
+    def test_native_and_imagined_o1_targets(self):
+        self.reset()
+        wm = WorldModel(22,self.layout.dim,use_prev_action=True,hidden=(32,),object_state_dim=13,
+                        object_rotation_geometry=True,action_dim=28,kinematic_wrist=True,dex_pd_target=True)
+        raw = torch.linspace(-.06,.06,28).unsqueeze(0).requires_grad_()
+        mdp = self.mdp
+        namespace = trainer_functions(dict(torch=torch, motion=self.motion, mdp=mdp, K=5, robot=self.robot,
+            args=SimpleNamespace(wrist_residual=True,action_mode="dex_residual", action_residual_scale=.5,
+                                 action_residual_clip=.6,action_residual_ema=.4,wrist_translation_limit=LIMITS[0],
+                                 wrist_rotation_limit=LIMITS[1],pi_object_error=False),
+            OBJECT_STATE_DIM=13, CONTROL_DT=CONTROL_DT, imagined_action=imagined_action,
+            finger_pd_target=finger_pd_target, wrist_step_target=wrist_step_target,
+            _scene_context=lambda f:None,_hand_object=lambda S,O,f:None, normalize_xi=self.layout.normalize,
+            pi=lambda *a,**k:raw, wm=wm))
+        f, state, prev, xi = self.env.f.clone(), self.env.state(), self.env.a_prev.clone(), self.env.xi.clone()
+        # Test at a ZOH boundary where the next command differs from the current one.
+        f.fill_(3)
+        self.env.f.copy_(f)
+        objects = self.env.object_state()
+        with patch.object(wm,"step",wraps=wm.step) as model:
+            imagined = namespace["_imag_step"](state, objects, mdp.obs(state,prev,xi,f).unsqueeze(1), prev,
+                                                f, xi, self.layout.normalize(xi), self.motion.goal(f,5))
+            sent = model.call_args.kwargs
+        with torch.no_grad(), patch("blinkmimic.env.wrist_step_target", wraps=wrist_step_target) as wrist, patch.object(
+            self.env.robot,"set_joint_position_target",wraps=self.env.robot.set_joint_position_target
+        ) as finger:
+            real = self.env.step_core(raw)
+            native_wrist, _ = wrist_step_target(*wrist.call_args.args)
+            target = finger.call_args.args[0]
+        torch.testing.assert_close(imagined[2], real["a"], rtol=0, atol=0)
+        torch.testing.assert_close(sent["pd_target"], target, rtol=0, atol=0)
+        for model_value, real_value in zip(sent["reference_root"], native_wrist):
+            torch.testing.assert_close(model_value, real_value, rtol=0, atol=0)
+        self.assertTrue((self.motion.command_joints(f) != self.motion.command_joints(f+1)).any())
+        with patch.object(wm,"inputs",wraps=wm.inputs) as inputs:
+            namespace["_wm_norm_data"](state, imagined[0], real["a"], prev, xi, f, objects, imagined[1])
+            for model_value, real_value in zip(inputs.call_args.kwargs["reference_root"], native_wrist):
+                torch.testing.assert_close(model_value, real_value, rtol=0, atol=0)
+            torch.testing.assert_close(inputs.call_args.kwargs["pd_target"], target, rtol=0, atol=0)
+        grad, = torch.autograd.grad(imagined[2].sum() + imagined[0][0].sum() + imagined[0][4].sum(), raw)
+        self.assertTrue(torch.isfinite(grad).all())
+        print("O1 native / _imag_step max diff 0.0 on 28 channels and both actuator targets; gradient finite")
+
+    def test_o2_legacy_defaults(self):
+        m = self.make_motion()
+        frame = m.clip_start + 3
+        torch.testing.assert_close(m.goal(frame,5), m.goal(frame,5,teacher=True), rtol=0, atol=0)
+        raw = torch.linspace(-2,2,28).unsqueeze(0)
+        prev = torch.zeros_like(raw)
+        out = imagined_action(raw,prev,"dex_residual",True,.5,.6,.4)
+        p,r,q = raw.tanh().split((3,3,22),-1)
+        old = torch.cat(((.4*(WRIST_TRANSLATION*p)).clamp(-WRIST_TRANSLATION_STEP,WRIST_TRANSLATION_STEP),
+                         (.4*(WRIST_ROTATION*r)).clamp(-WRIST_ROTATION_STEP,WRIST_ROTATION_STEP),.4*(.5*q)), -1)
+        torch.testing.assert_close(out, old, rtol=0, atol=0)
+        for a,b in zip(wuji_wrist_finger_costs(out,prev), wuji_wrist_finger_costs(out,prev,WRIST_TRANSLATION,WRIST_ROTATION)):
+            torch.testing.assert_close(a,b,rtol=0,atol=0)
+        print("O2 default reference, action bounds and reward normalization are bitwise compatible")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--run", type=Path, required=True)
+    opts, test_args = parser.parse_known_args()
+    unittest.main(argv=[sys.argv[0], *test_args])

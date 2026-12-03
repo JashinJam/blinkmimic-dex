@@ -11,7 +11,7 @@ from blinkmimic.kinematics import Kinematics
 from blinkmimic.mdp import MDP
 from blinkmimic.networks import Critic, Policy, WorldModel
 from blinkmimic.robot import get_robot
-from blinkmimic.rotations import mm3, mv3, so3_exp
+from blinkmimic.rotations import mat_to_6d, mm3, mv3, so3_exp
 from blinkmimic.training_context import rollout_horizon, scene_context_table
 
 
@@ -56,7 +56,11 @@ class TrainingContextTest(unittest.TestCase):
 
         base = mdp.critic_features(S, frame, xi, obj)
         critic_inputs = mdp.critic_features(S, frame, xi, obj, scene_ctx=ctx)
-        torch.testing.assert_close(critic_inputs, torch.cat((base, ctx), dim=-1))
+        world_wrist = torch.cat((p, mat_to_6d(R)), dim=-1)
+        context_start = base.shape[-1] - world_wrist.shape[-1]
+        critic_ctx = critic_inputs[:, context_start:-world_wrist.shape[-1]]
+        self.assertTrue(torch.count_nonzero(critic_ctx, dim=-1).gt(0).all())
+        torch.testing.assert_close(critic_inputs, torch.cat((base[:, :context_start], ctx, world_wrist), dim=-1))
         critic = Critic(critic_inputs.shape[-1], hidden=(512, 256, 128))
         self.assertEqual([m.out_features for m in critic.net if isinstance(m, torch.nn.Linear)], [512, 256, 128, 1])
         self.assertEqual(obs.shape[-1], 87)

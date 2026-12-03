@@ -103,6 +103,9 @@ parser.add_argument("--wrist_residual", action="store_true",
                     help="prepend 3 wrist translation and 3 wrist rotation logits to the finger residual action")
 parser.add_argument("--action_residual_scale", type=float, default=0.5, help="--action_mode dex_residual: residual = scale * tanh(a_net)")
 parser.add_argument("--action_residual_clip", type=float, default=0.6, help="--action_mode dex_residual: residual clamp in radians")
+parser.add_argument("--wrist_translation_limit", type=float, default=None, help="wrist residual translation envelope, metres")
+parser.add_argument("--wrist_rotation_limit", type=float, default=None, help="wrist residual rotation envelope, radians")
+parser.add_argument("--human_command_dir", type=str, default=None, help="unanchored, strictly causal human command cache")
 parser.add_argument("--action_residual_ema", type=float, default=0.5, help="--action_mode dex_residual: residual EMA coefficient (0.5 = half new)")
 parser.add_argument("--pi_ref_skip", action="store_true",
                     help="reference-action skip connection, a = (q_ref(f+1) - q0) / alpha + network output")
@@ -287,7 +290,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from blinkmimic.actions import WRIST_DIM, fixed_wrist, wrist_target
+from blinkmimic.actions import WRIST_DIM, WRIST_ROTATION, WRIST_TRANSLATION, wrist_step_target
 from blinkmimic.buffer import ReplayBuffer, assert_frame_indices
 from blinkmimic.dr import XiLayout
 from blinkmimic.env import (
@@ -326,9 +329,19 @@ if args.goal_frames <= 0:
 args.reference_layout = "past_frames_3d_v4"
 if args.wrist_residual and (not robot.kinematic_root or args.action_mode != "dex_residual"):
     raise ValueError("--wrist_residual requires a kinematic root and --action_mode dex_residual")
+args.wrist_translation_limit = WRIST_TRANSLATION if args.wrist_translation_limit is None else args.wrist_translation_limit
+args.wrist_rotation_limit = WRIST_ROTATION if args.wrist_rotation_limit is None else args.wrist_rotation_limit
 args.pi_object_velocity_tanh = args.pi_object_state
 kin = Kinematics(robot, dev)
 motion = MotionLib.from_dir(args.motion_dir or robot.motion_dir, robot, kin, dev, causal_goal=args.causal_goal)
+if args.human_command_dir:
+    if not (args.causal_goal and args.wrist_residual and args.dynamic_object):
+        parser.error("--human_command_dir requires causal goals, wrist residuals and dynamic objects")
+    if args.pi_object_error or (args.pi_object_state and args.tactile_gru):
+        parser.error("human-command Actor accepts object state or touch without a teacher-relative object error")
+    motion.load_human_commands(args.human_command_dir)
+    args.human_command_anchor = False
+    args.human_command_sha256 = motion.human_commands.sha256
 object_mjcfs = resolve_object_mjcfs(args.object_mjcf_dir, motion.clip_object_ids, args.dynamic_object)
 context_mjcfs = resolve_context_mjcfs(args.context_manifest, motion.names)
 object_enabled = args.object_mjcf is not None or object_mjcfs is not None
@@ -365,7 +378,8 @@ reward_cfg = RewardCfg(profile=args.reward_profile, w_object_rel=args.object_rel
                        wuji_action_smooth_weight=args.wuji_action_smooth_weight)
 mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), layout.dim, robot.sensing,
           cfg=reward_cfg, include_root_position_error=robot.include_root_position_error,
-          task_object_fail_m=args.task_object_fail_m, wrist_residual=args.wrist_residual)
+          task_object_fail_m=args.task_object_fail_m, wrist_residual=args.wrist_residual,
+          wrist_translation_limit=args.wrist_translation_limit, wrist_rotation_limit=args.wrist_rotation_limit)
 pipe = ObsPipeline(robot, mdp, layout, dev, PHYSICS_DT)
 K, Hh = args.goal_frames, args.hist
 CRITIC_K = 1 if robot.kinematic_root else K
@@ -455,6 +469,11 @@ if args.resume:
         raise ValueError("--resume requires a checkpoint trained with next-wrist object increments")
     if ck["args"].get("scene_context_mapping") != args.scene_context_mapping:
         raise ValueError("--resume requires the checkpoint's training scene context mapping")
+    if ck["args"].get("human_command_sha256") != getattr(args, "human_command_sha256", None):
+        raise ValueError("--resume requires the checkpoint's exact human command cache")
+    if (ck["args"].get("wrist_translation_limit", WRIST_TRANSLATION),
+        ck["args"].get("wrist_rotation_limit", WRIST_ROTATION)) != (args.wrist_translation_limit, args.wrist_rotation_limit):
+        raise ValueError("--resume requires the checkpoint's wrist residual envelope")
     check_pruned(ck.get("args", {}), what=args.resume)
     wm.load_state_dict(ck["wm"]), pi.load_state_dict(ck.get("pi_live", ck["pi"])), critic.load_state_dict(ck["critic"])
     critic_target.load_state_dict(ck.get("critic_target", ck["critic"]))
@@ -497,11 +516,10 @@ def _pd_target(a, f):
 
 
 def _model_step(S, O, a, a_prev, xi_n, f, f1):
-    reference_root = motion.ref_state(f1)[:4] if robot.kinematic_root else None
     if args.wrist_residual:
-        wrist = a[..., :WRIST_DIM]
-        preserve_reference = fixed_wrist(wrist, a_prev[..., :WRIST_DIM])
-        reference_root = wrist_target(S, reference_root, wrist, CONTROL_DT, preserve_reference)
+        reference_root, _ = wrist_step_target(motion, S, f, f1, a, a_prev, CONTROL_DT)
+    else:
+        reference_root = motion.ref_state(f1)[:4] if robot.kinematic_root else None
     prediction = wm.step(S, a, a_prev, xi_n, O, reference_root=reference_root, scene_ctx=_scene_context(f),
                          pd_target=_pd_target(a, f), hand_object=_hand_object(S, O, f))
     return prediction if OBJECT_STATE_DIM else (prediction, None)
@@ -549,7 +567,8 @@ def _wm_err(S_hat, O_hat, s1, O1, mask):
 def _imag_action(o_hist, g, a_prev, context, object_hist):
     logits = pi(o_hist, g, context=context, object_hist=object_hist)
     return imagined_action(logits, a_prev, args.action_mode, args.wrist_residual, args.action_residual_scale,
-                           args.action_residual_clip, args.action_residual_ema), logits
+                           args.action_residual_clip, args.action_residual_ema,
+                           args.wrist_translation_limit, args.wrist_rotation_limit), logits
 
 
 def _imag_step(S, O, o_hist, a_prev, f, xi, xi_n, g, context=None, object_hist=None):
@@ -599,14 +618,17 @@ def _critic_loss(X, Y):
 
 
 def _wm_norm_data(S0, S1, a, a_prev, xi, f, O0=None, O1=None):
-    inputs = wm.inputs(S0, a, a_prev, normalize_xi(xi), O0, reference_root=S1[:4], scene_ctx=_scene_context(f),
+    reference_root = S1[:4]
+    if motion.human_commands is not None:
+        reference_root, _ = wrist_step_target(motion, S0, f, motion.next_frame(f), a, a_prev, CONTROL_DT)
+    inputs = wm.inputs(S0, a, a_prev, normalize_xi(xi), O0, reference_root=reference_root, scene_ctx=_scene_context(f),
                        pd_target=_pd_target(a, f), hand_object=_hand_object(S0, O0, f))
     return inputs, wm.targets(S0, S1, O0, O1), wm.increments(S0, S1, O0, O1)
 
 
 def _critic_input(S, O, f, xi_n):
     features = mdp.critic_features(S, f, xi_n, O, scene_ctx=_scene_context(f), hand_object=_hand_object(S, O, f))
-    return torch.cat((features, motion.goal(f, CRITIC_K)), dim=-1)
+    return torch.cat((features, motion.goal(f, CRITIC_K, teacher=True)), dim=-1)
 
 
 model_step_c = torch.compile(_model_step)
@@ -891,7 +913,7 @@ env = TrackingSim(sim_cfg, args.num_envs, robot, motion, mdp, dev, gamma=args.ga
                   residual_ema=args.action_residual_ema, context_mjcfs=context_mjcfs)
 if args.action_mode == "dex_residual":
     print(f"action_mode=dex_residual | action_dim={mdp.action_dim} | scale={args.action_residual_scale} clip={args.action_residual_clip} rad "
-          f"ema={args.action_residual_ema} | target = q_ref + residual", flush=True)
+          f"ema={args.action_residual_ema} | wrist envelope={args.wrist_translation_limit} m/{args.wrist_rotation_limit} rad | target = command + residual", flush=True)
 
 if INIT_BINS is not None:  # --resume: the checkpoint's reset-sampler statistics (episodes already running keep their start)
     env.bin_G.copy_(INIT_BINS["bin_G"]), env.bin_fail.copy_(INIT_BINS["bin_fail"]), env.bin_w_avg.copy_(INIT_BINS["bin_w_avg"])

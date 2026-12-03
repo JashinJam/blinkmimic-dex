@@ -221,15 +221,23 @@ class MotionLib:
         return torch.cat((position, rotation), dim=-1).flatten(1)
 
     def load_human_commands(self, directory: str | Path) -> None:
-        """Bind command-only 60 Hz capture/50 Hz control caches to the existing clip clock."""
+        """Bind causal command-only caches to the existing 50 Hz clip clock."""
         clips, digests = [], {}
         for name, n in zip(self.names, self.clip_len.tolist()):
             path = Path(directory) / f"{name}.npz"
             with np.load(path, allow_pickle=False) as data:
                 tick = np.arange(n, dtype=np.int64)
+                if "command_source_rate_hz" in data:
+                    rate = float(data["command_source_rate_hz"])
+                    source_count = int(data["source_frame_count"])
+                    if rate != 12.5 or source_count <= 0:
+                        raise ValueError(f"{path}: unsupported source command clock")
+                    source_frame = np.minimum(tick // 4, source_count - 1)
+                else:
+                    source_frame = tick * 6 // 5  # existing 60 Hz capture caches
                 if (int(data["command_rate_hz"]) != round(1 / CONTROL_DT)
                         or not np.array_equal(data["control_tick"], tick)
-                        or not np.array_equal(data["human_source_frame"], tick * 6 // 5)):
+                        or not np.array_equal(data["human_source_frame"], source_frame)):
                     raise ValueError(f"{path}: incompatible or noncausal command clock")
                 keys = ("command_root_pos", "command_root_quat_wxyz", "command_q_geo")
                 arrays = [np.asarray(data[key], dtype=np.float32) for key in keys]
@@ -288,13 +296,14 @@ class MotionLib:
         fut = f.unsqueeze(-1) + torch.arange(1, K + 1, device=f.device)
         return torch.minimum(fut, end.unsqueeze(-1))
 
-    def goal(self, f: torch.Tensor, K: int, anchor: HumanCommandAnchor | None = None) -> torch.Tensor:
+    def goal(self, f: torch.Tensor, K: int, anchor: HumanCommandAnchor | None = None, *,
+             teacher: bool = False) -> torch.Tensor:
         """Goal features from the reference.
 
         The released recipe uses K future frames and central differences. Causal mode uses the
         most recent K frames from this clip, with backward differences and start-frame padding.
         """
-        commands = self.human_commands
+        commands = None if teacher else self.human_commands
         if anchor is not None and self.legacy_goal:
             position, orientation = self.command_root(f, anchor)
             joints = self.command_joints(f, anchor)

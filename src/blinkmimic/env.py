@@ -24,7 +24,7 @@ from mjlab.sim import MujocoCfg, Simulation, SimulationCfg
 from mjlab.terrains import TerrainEntityCfg
 from mjlab.utils.spec_config import CollisionCfg
 
-from .actions import WRIST_DIM, dex_raw_residual, filtered_dex_action, fixed_wrist, wrist_target
+from .actions import WRIST_DIM, dex_raw_residual, filtered_dex_action, wrist_step_target
 from .dr import DomainRandomizer, XiLayout
 from .mdp import MAX_STEP_REWARD, MDP, flatten_state
 from .motion import CONTROL_DT, OBJECT_POSE_GOAL_DIM, HumanCommandAnchor, MotionLib
@@ -213,7 +213,8 @@ class TrackingSim:
                  task_object_fail_m: float | None = None, task_object_fail_grace_steps: int = 15,
                  object_ref_velocity: bool = False, action_mode: str = "legacy",
                  residual_scale: float = 0.5, residual_clip: float = 0.6, residual_ema: float = 0.5,
-                 context_mjcfs: dict[str, str] | None = None, human_command_anchor: bool = False):  # fmt: skip
+                 context_mjcfs: dict[str, str] | None = None, human_command_anchor: bool = False,
+                 eval_init_human_command: bool = False):  # fmt: skip
         """``randomize`` (default: not eval_mode) switches domain randomization, observation noise and
         delay, and pushes; ``eval_mode`` switches evaluation bookkeeping (no auto-reset, episode starts
         exactly on the reference)."""
@@ -222,6 +223,11 @@ class TrackingSim:
             raise ValueError("human commands require a kinematic wrist, dex_residual, and a free dynamic object")
         if human_command_anchor and motion.human_commands is None:
             raise ValueError("human-command anchoring requires a human command cache")
+        if eval_init_human_command and (
+            not eval_mode or motion.human_commands is None or human_command_anchor or randomize
+        ):
+            raise ValueError("human-command initialization requires unanchored deterministic command evaluation")
+        self.eval_init_human_command = eval_init_human_command
         scene_cfg = make_scene_cfg(robot, num_envs, object_mjcf, dynamic_object, object_mjcfs)
         context_mjcfs = context_mjcfs or {}
         fixture_paths = tuple(dict.fromkeys(context_mjcfs.values()))
@@ -651,12 +657,22 @@ class TrackingSim:
             return
         n = len(env_ids)
         dev = self.device
-        if frames is None:
-            frames, bins = self.sample_frames(n)
-        else:
-            bins = self.motion.frame_bin[frames]
         m, c = self.motion, self.spec.dr
-        p, R, v, w, q, qd = (x.clone() for x in m.ref_state(frames))
+        if self.eval_init_human_command:
+            if frames is None:
+                frames = m.clip_start[env_ids % len(m.names)]
+            if not torch.equal(frames, m.clip_start[m.clip_id[frames]]):
+                raise ValueError("human-command evaluation must start at the first frame of each clip")
+            bins = m.frame_bin[frames]
+            p, R = m.command_root(frames)
+            q = m.command_joints(frames)
+            v, w, qd = torch.zeros_like(p), torch.zeros_like(p), torch.zeros_like(q)
+        else:
+            if frames is None:
+                frames, bins = self.sample_frames(n)
+            else:
+                bins = m.frame_bin[frames]
+            p, R, v, w, q, qd = (x.clone() for x in m.ref_state(frames))
         if self.reset_noise:
             u = lambda half: torch.stack([torch.empty(n, device=dev).uniform_(-h, h) for h in half], -1)  # noqa: E731
             p = p + u(c.reset_pos)
@@ -666,7 +682,8 @@ class TrackingSim:
             q = q + torch.empty_like(q).uniform_(-c.reset_joint_pos, c.reset_joint_pos)
             if c.reset_joint_vel > 0:
                 qd = qd + torch.empty_like(qd).uniform_(-c.reset_joint_vel, c.reset_joint_vel)
-        q = torch.clamp(q, self.mdp.kin.q_lo, self.mdp.kin.q_hi)
+        if not self.eval_init_human_command:
+            q = torch.clamp(q, self.mdp.kin.q_lo, self.mdp.kin.q_hi)
         # mjlab's reset clears solver warm-start data and actuator targets, so it runs before the writes
         self.sim.reset(env_ids)
         self.scene.reset(env_ids)
@@ -892,15 +909,10 @@ class TrackingSim:
         ep_step = self.ep_step.clone()
         legacy_wrist = None
         if self.wrist_residual:
-            act = filtered_dex_action(a, a_prev, self.residual_scale, self.residual_clip, self.residual_ema)
-            wrist = act[..., :WRIST_DIM]
-            if human_wrist:
-                # A live human command must already be available when the action is chosen.
-                reference = self.motion.command_root(f, self.human_anchor)
-            else:
-                reference = self.motion.ref_state(f1)[:4]
-                legacy_wrist = fixed_wrist(wrist, a_prev[..., :WRIST_DIM])
-            target_p, target_R, wrist_v, wrist_w = wrist_target(S, reference, wrist, CONTROL_DT, legacy_wrist)
+            act = filtered_dex_action(a, a_prev, self.residual_scale, self.residual_clip, self.residual_ema,
+                                      self.mdp.wrist_translation_limit, self.mdp.wrist_rotation_limit)
+            (target_p, target_R, wrist_v, wrist_w), legacy_wrist = wrist_step_target(
+                self.motion, S, f, f1, act, a_prev, CONTROL_DT, self.human_anchor)
             start_p, start_quat = S[0], mat_to_quat(S[1])
             target_quat = mat_to_quat(target_R)
             start_wrist = (start_p, start_quat, wrist_v, wrist_w)

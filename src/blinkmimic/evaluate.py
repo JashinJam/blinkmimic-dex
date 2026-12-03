@@ -33,6 +33,10 @@ parser.add_argument("--record", type=str, default=None, help="save trajectories 
 parser.add_argument("--motion_dir", type=str, default=None, help="defaults to the robot's motion directory")
 parser.add_argument("--human_command_dir", type=str, default=None,
                     help="separate prerecorded causal human wrist and finger commands, aligned to the motion clips")
+parser.add_argument("--eval_init_human_command", action="store_true",
+                    help="start each evaluation clip at its causal hand command, with zero hand velocity")
+parser.add_argument("--wrist_translation_limit", type=float, default=None)
+parser.add_argument("--wrist_rotation_limit", type=float, default=None)
 parser.add_argument("--human_command_anchor", action="store_true",
                     help="engage human wrist and finger deltas from the robot's observed pose at reset")
 parser.add_argument("--object_mjcf", type=str, default=None, help="optional reference or dynamic object MJCF")
@@ -90,6 +94,7 @@ import numpy as np
 import torch
 
 import blinkmimic.networks as networks
+from blinkmimic.actions import WRIST_ROTATION, WRIST_TRANSLATION
 from blinkmimic.dr import XiLayout
 from blinkmimic.env import TACTILE_DIM, TrackingSim, make_sim, resolve_context_mjcfs, resolve_object_mjcfs
 from blinkmimic.kinematics import Kinematics
@@ -158,6 +163,14 @@ def evaluate(env: TrackingSim, ck: dict | None, record: str | None = None) -> di
         if args.action_residual_ema is not None and args.action_residual_ema != trained_ema:
             raise ValueError("checkpoint and evaluation must use the same action residual EMA")
         env.residual_ema = trained_ema
+    limits = []
+    for key, default in (("wrist_translation_limit", WRIST_TRANSLATION), ("wrist_rotation_limit", WRIST_ROTATION)):
+        requested = getattr(args, key)
+        saved = float(a_.get(key, default))
+        if ck is not None and requested is not None and requested != saved:
+            raise ValueError(f"checkpoint and evaluation must use the same --{key}")
+        limits.append(saved if ck is not None or requested is None else requested)
+    env.mdp.set_wrist_limits(*limits)
     commands = motion.human_commands
     if a_.get("human_command_sha256") and commands is None:
         raise ValueError("this checkpoint requires --human_command_dir")
@@ -172,10 +185,12 @@ def evaluate(env: TrackingSim, ck: dict | None, record: str | None = None) -> di
     motion.set_causal_goal(a_.get("causal_goal", False))
     motion.legacy_goal = ck is not None and a_.get("reference_layout") != "past_frames_3d_v4"
     rotation_goal = bool(a_.get("pi_object_rotation_goal", False))
+    object_pose_goal = bool(a_.get("pi_object_pose_goal", False))
+    if args.eval_init_human_command and (rotation_goal or object_pose_goal):
+        raise ValueError("strict human-command evaluation cannot use reference-derived object goals")
     if rotation_goal and not args.dynamic_object:
         raise ValueError("an object rotation goal requires free-object evaluation")
     motion.set_object_rotation_goal(rotation_goal)
-    object_pose_goal = bool(a_.get("pi_object_pose_goal", False))
     if object_pose_goal and (not args.dynamic_object or not a_.get("pi_object_state") or a_.get("tactile_gru")):
         raise ValueError("object pose goals are only available to the privileged free-object Actor")
     motion.set_object_pose_goal(object_pose_goal)
@@ -420,6 +435,8 @@ def evaluate(env: TrackingSim, ck: dict | None, record: str | None = None) -> di
     if commands is not None:
         res["human_command_sha256"] = commands.sha256
         res["human_command_anchor"] = args.human_command_anchor
+        res["eval_init_human_command"] = args.eval_init_human_command
+        res["wrist_translation_limit"], res["wrist_rotation_limit"] = limits
     if dynamic_object_eval:
         res["object_pos_threshold_m"] = OBJECT_POS_SUCCESS_M
         res["object_rot_threshold_deg"] = OBJECT_ROT_SUCCESS_DEG
@@ -444,7 +461,8 @@ env = TrackingSim(sim_cfg, N, robot, motion, mdp, dev, eval_mode=True, randomize
                   action_mode=args.action_mode, residual_scale=args.action_residual_scale,
                   residual_clip=args.action_residual_clip,
                   residual_ema=0.5 if args.action_residual_ema is None else args.action_residual_ema,
-                  context_mjcfs=context_mjcfs, human_command_anchor=args.human_command_anchor)
+                  context_mjcfs=context_mjcfs, human_command_anchor=args.human_command_anchor,
+                  eval_init_human_command=args.eval_init_human_command)
 if args.zero_residual:
     res = evaluate(env, None, args.record)
     print(json.dumps({k: v for k, v in res.items() if k != "per_clip"}, indent=1))
