@@ -1,0 +1,190 @@
+"""Run native strict Sharpa evaluation and an additional 50-step closed-loop hold."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+from dataclasses import replace
+import json
+from pathlib import Path
+import runpy
+import sys
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+import numpy as np
+import torch
+
+from blinkmimic.env import TrackingSim
+from blinkmimic.motion import CONTROL_DT
+
+
+HOLD_STEPS = 50
+EARLY_FAIL_M = .20
+HOLD_ERROR_M = .05
+
+
+def extend_motion(motion, steps):
+    """Append static targets in memory. Keep every original pose and derivative."""
+    ends = motion.clip_end
+    terminal = torch.zeros((motion.num_frames,), device=ends.device, dtype=torch.long)
+    terminal[ends] = steps
+    repeats = terminal + 1
+    source = torch.arange(motion.num_frames, device=ends.device).repeat_interleave(repeats)
+    tail = torch.arange(len(source), device=ends.device) > (repeats.cumsum(0) - repeats)[source]
+
+    def extend(values, velocity=False):
+        if values is None:
+            return None
+        result = values[source]
+        if velocity:
+            result[tail] = 0
+        return result
+
+    poses = ("root_p", "root_R", "root_gz", "q", "body_p", "body_R", "evaluation_site_p",
+             "object_p", "object_R", "frame_bin")
+    velocities = ("root_v", "root_w", "qd", "body_v", "body_w", "object_v", "object_w",
+                  "root_v_local", "root_w_local", "goal_root_v", "goal_root_w",
+                  "goal_root_v_local", "goal_root_w_local", "goal_qd")
+    for name in poses + velocities:
+        setattr(motion, name, extend(getattr(motion, name), name in velocities))
+    commands = motion.human_commands
+    if commands is not None:
+        motion.human_commands = replace(
+            commands, p=extend(commands.p), R=extend(commands.R), q=extend(commands.q),
+            v_local=extend(commands.v_local, True), w_local=extend(commands.w_local, True),
+            qd=extend(commands.qd, True),
+        )
+    offset = torch.arange(len(ends), device=ends.device) * steps
+    motion.bin_start = motion.bin_start + offset[motion.bin_clip]
+    motion.clip_id = motion.clip_id[source]
+    motion.clip_start = motion.clip_start + offset
+    motion.clip_len = motion.clip_len + steps
+    motion.clip_end = ends + offset + steps
+    motion.num_frames = len(source)
+
+
+def measure_clip(pos, vz, contact, ref, final_index, strict_mt):
+    """Rows are post-step states, starting one control interval after reset."""
+    final = pos[final_index] - ref
+    hold = pos[final_index + 1:]
+    if len(hold) != HOLD_STEPS or final_index < 4:
+        raise ValueError("expected a five-step terminal velocity window and exactly 50 hold steps")
+    if not (np.isfinite(pos).all() and np.isfinite(vz).all() and np.isfinite(ref).all()):
+        raise FloatingPointError("nonfinite object state in final or hold trajectory")
+    errors = np.linalg.norm(hold - ref, axis=-1)
+    early = np.flatnonzero(errors > EARLY_FAIL_M)
+    drop = float(hold[-1, 2] - ref[2])
+    passed = strict_mt and not len(early) and errors[-1] <= HOLD_ERROR_M and drop >= -HOLD_ERROR_M
+    return dict(
+        strict_mt_pass=bool(strict_mt), final_pos_cm=float(np.linalg.norm(final) * 100),
+        final_z_lag_cm=float(final[2] * 100),
+        final_vz_mps=float(np.mean(vz[final_index-4:final_index+1])),
+        hold_1s_final_pos_cm=float(errors[-1] * 100), hold_1s_z_drop_cm=drop * 100,
+        hold_1s_contact_frac=float(np.mean(contact[final_index+1:])),
+        hold_1s_early_fail_step=int(early[0] + 1) if len(early) else None,
+        hold_1s_pass=bool(passed),
+    )
+
+
+def run(args):
+    with TemporaryDirectory(prefix="blinkmimic-hold-") as tmp:
+        native = ["blinkmimic.evaluate", "--robot", "sharpa", "--run_dir", tmp,
+                  "--motion_dir", str(args.motion_dir), "--object_mjcf_dir", str(args.object_mjcf_dir),
+                  "--context_manifest", str(args.context_manifest), "--dynamic_object", "--object_ref_velocity",
+                  "--action_mode", "dex_residual", "--wrist_residual", "--action_residual_ema", ".4",
+                  "--goal_frames", "5", "--success_criterion", "mt", "--mt_grace_steps", "15",
+                  "--object_early_fail_m", str(EARLY_FAIL_M), "--reward_profile", "wuji_v1", "--seed", "0"]
+        if args.eval_init_human_command:
+            native += ["--human_command_dir", str(args.human_command_dir), "--eval_init_human_command"]
+        if args.live_policy:
+            native.append("--live_policy")
+        with patch.object(sys, "argv", native):
+            module = runpy.run_module("blinkmimic.evaluate", run_name="__main__")
+    env = module["env"]
+    ck = torch.load(args.ckpt, map_location=env.device, weights_only=True)
+    if not ck["args"].get("causal_goal"):
+        raise ValueError("hold replay requires a checkpoint using causal goal history")
+    model = env.sim.mj_model
+    collision_geoms = [
+        i for i in range(model.ngeom)
+        if (model.geom_contype[i] or model.geom_conaffinity[i])
+        and ("collision_" in model.geom(i).name or model.geom(i).name.startswith("fixed_context_"))
+    ]
+    if not (env.eval_mode and env.object_ref_velocity and not env.randomize and env.object_assist is None
+            and not env.push_enabled and env.human_anchor is None
+            and collision_geoms and (model.geom_condim[collision_geoms] == 4).all()):
+        raise ValueError("hold replay requires deterministic, unassisted condim=4 physical evaluation")
+
+    evaluate = module["evaluate"]
+    strict = evaluate(env, ck)
+    motion = env.motion
+    lengths = motion.clip_len.tolist()
+    reference = motion.object_p[motion.clip_end].cpu().numpy()
+    extend_motion(motion, HOLD_STEPS)
+    rows = []
+    q_addresses = torch.stack([obj.indexing.free_joint_q_adr[:3] for obj in env.objects])
+    z_addresses = torch.stack([obj.indexing.free_joint_v_adr[2] for obj in env.objects])
+
+    def step_to_hold_end(sim, action):
+        # Keep native policy inference, history, reset and physics. Ignore early
+        # termination here so even failed clips have a measured full endpoint.
+        out = sim.step_core(action)
+        sim.done_eval |= sim.f == motion.clip_end
+        position = sim.sim.data.qpos.gather(1, q_addresses[sim.active_object_index]) - sim.scene.env_origins
+        vz = sim.sim.data.qvel.gather(1, z_addresses[sim.active_object_index, None]).squeeze(1)
+        rows.append((sim.f.clone(), position, vz, out["tactile1"].bool().any(-1)))
+        return out
+
+    with patch.object(TrackingSim, "step", step_to_hold_end):
+        evaluate(env, ck)
+    frame, pos, vz, contact = (torch.stack(items).cpu().numpy() for items in zip(*rows))
+    result = []
+    for i, name in enumerate(motion.names):
+        transitions = lengths[i] - 1 + HOLD_STEPS
+        np.testing.assert_array_equal(frame[:transitions, i], int(motion.clip_start[i]) + np.arange(1, transitions+1))
+        values = measure_clip(pos[:transitions, i], vz[:transitions, i], contact[:transitions, i],
+                              reference[i], lengths[i] - 2, strict["per_clip_metrics"][name]["mt_rate"] == 1)
+        result.append(dict(clip=name, object_asset_id=motion.clip_object_ids[i], frames=lengths[i],
+                           hold_steps=HOLD_STEPS, **values))
+    if sum(row["strict_mt_pass"] for row in result) != len(result) - strict["n_task_failed"]:
+        raise AssertionError("strict MT denominator mismatch")
+    args.output.mkdir(parents=True, exist_ok=False)
+    with (args.output / "per_clip.csv").open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(result[0]))
+        writer.writeheader()
+        writer.writerows(result)
+    np.savez_compressed(args.output / "object_trace.npz", names=motion.names, frames=frame, pos=pos, vz=vz,
+                        contact=contact, ref_final_pos=reference, nominal_frames=lengths)
+    summary = dict(
+        checkpoint=str(args.ckpt), iteration=ck["iteration"], policy=strict["policy_weights"],
+        init_pose="q_geo" if args.eval_init_human_command else "q_phys", n_clips=len(result),
+        strict_mt_passed=sum(row["strict_mt_pass"] for row in result),
+        hold_1s_passed=sum(row["hold_1s_pass"] for row in result), hold_steps=HOLD_STEPS,
+        hold_seconds=HOLD_STEPS * CONTROL_DT, object_early_fail_m=EARLY_FAIL_M,
+        final_pos_cm_mean=float(np.mean([row["final_pos_cm"] for row in result])),
+        final_z_lag_cm_mean=float(np.mean([row["final_z_lag_cm"] for row in result])),
+        hold_1s_final_pos_cm_mean=float(np.mean([row["hold_1s_final_pos_cm"] for row in result])),
+    )
+    (args.output / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n")
+    (args.output / "native_strict.json").write_text(json.dumps(strict, indent=2, allow_nan=False) + "\n")
+    print(json.dumps(summary, indent=2))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("ckpt", "motion_dir", "object_mjcf_dir", "context_manifest", "output"):
+        parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--human_command_dir", type=Path)
+    parser.add_argument("--eval_init_human_command", action="store_true")
+    parser.add_argument("--live_policy", action="store_true")
+    args = parser.parse_args()
+    if args.eval_init_human_command != (args.human_command_dir is not None):
+        parser.error("O1 evaluation requires --human_command_dir and --eval_init_human_command together")
+    if args.output.exists():
+        parser.error("--output must be a new directory")
+    run(args)
+
+
+if __name__ == "__main__":
+    main()

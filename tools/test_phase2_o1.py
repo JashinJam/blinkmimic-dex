@@ -25,8 +25,9 @@ from blinkmimic.networks import Policy, WorldModel
 from blinkmimic.robot import get_robot
 from blinkmimic.rotations import so3_exp
 from blinkmimic.training_context import finger_pd_target, imagined_action
-from build_spider_o1_commands import fold_commands
+from build_spider_o1_commands import fold_commands, smooth_commands
 from convert_spider_sharpa import FoldedHand
+from eval_hold_stability import HOLD_STEPS, extend_motion, measure_clip
 
 
 LIMITS = .08, .5236
@@ -127,7 +128,81 @@ class O1Tests(unittest.TestCase):
             new_wrist, new_q, _, _ = fold_commands(hand, source, changed, frames)
             np.testing.assert_array_equal(wrist[:cutoff+1], new_wrist[:cutoff+1])
             np.testing.assert_array_equal(q[:cutoff+1], new_q[:cutoff+1])
-        print("future source perturbation: ZOH wrist and fingers max diff 0.0, including clock boundaries")
+            for nominal, altered in zip(smooth_commands(wrist, q, .45), smooth_commands(new_wrist, new_q, .45)):
+                np.testing.assert_array_equal(nominal[:cutoff+1], altered[:cutoff+1])
+        print("future source perturbation: ZOH and two-stage EMA wrist pose and fingers max diff 0.0")
+
+    def test_smoothing_initialization_and_no_step_overshoot(self):
+        wrist = np.zeros((60, 7), dtype=np.float64)
+        wrist[:4, 3] = 1.
+        wrist[4:, :3] = (1., -2., .5)
+        # Deliberately flip the sign of the target quaternion.
+        wrist[4:, 3:] = (-.5, 0., 0., -np.sqrt(.75))
+        q = np.zeros((60, 22))
+        q[4:] = np.linspace(-1., 1., 22)
+        filtered, joints = smooth_commands(wrist, q, .45)
+        np.testing.assert_array_equal(filtered[0], wrist[0])
+        np.testing.assert_array_equal(joints[0], q[0])
+        np.testing.assert_allclose(np.linalg.norm(filtered[:, 3:], axis=1), 1., rtol=0, atol=1e-15)
+        angle = 2 * np.arctan2(filtered[:, 6], filtered[:, 3])
+        target_angle = 2 * np.pi / 3
+        self.assertTrue(((angle >= 0) & (angle <= target_angle)).all())
+        self.assertTrue((np.diff(angle) >= 0).all())
+        self.assertAlmostEqual(angle[4], .45 ** 2 * target_angle)
+        np.testing.assert_allclose(filtered[4, :3], .45 ** 2 * wrist[4, :3])
+        np.testing.assert_allclose(joints[4], .45 ** 2 * q[4])
+        for a, b in ((filtered[:, :3], wrist[:, :3]), (joints, q)):
+            self.assertTrue(((a >= b.min(axis=0)) & (a <= b.max(axis=0))).all())
+            self.assertTrue((np.diff(a, axis=0) * b[-1] >= 0).all())
+
+    def test_hold_extension_preserves_original_frames_and_freezes_endpoint(self):
+        motion = MotionLib([self.file, self.file], self.kin, "cpu", self.robot.load_motion, causal_goal=True)
+        motion.load_human_commands(opts.run/"train/commands")
+        last = motion.clip_end.clone()
+        start = motion.clip_start.clone()
+        commands = motion.human_commands
+        targets = motion.ref_state(last)
+        extend_motion(motion, HOLD_STEPS)
+        self.assertEqual(motion.clip_start.tolist(), [0, int(start[1]) + HOLD_STEPS])
+        for clip in range(2):
+            end = int(motion.clip_end[clip])
+            frames = torch.arange(end - HOLD_STEPS + 1, end + 1)
+            for field in ("p", "R", "q"):
+                samples = getattr(motion.human_commands, field)
+                original = getattr(commands, field)
+                torch.testing.assert_close(samples[frames], original[last[clip]].expand_as(samples[frames]),
+                                           rtol=0, atol=0)
+                torch.testing.assert_close(samples[motion.clip_start[clip]:end-HOLD_STEPS+1],
+                                           original[start[clip]:last[clip]+1], rtol=0, atol=0)
+            p, R, v, w, joints, qd = motion.ref_state(frames)
+            for value, original in zip((p, R, joints), (targets[0], targets[1], targets[4])):
+                torch.testing.assert_close(value, original[clip].expand_as(value), rtol=0, atol=0)
+            for value in (v, w, qd, motion.human_commands.v_local[frames], motion.human_commands.qd[frames]):
+                self.assertFalse(bool(value.any()))
+        self.assertIs(motion.human_commands.sha256, commands.sha256)
+
+    def test_hold_outcome_requires_strict_mt_and_all_50_steps(self):
+        endpoint = 9
+        pos = np.zeros((endpoint + 1 + HOLD_STEPS, 3))
+        vz = np.arange(len(pos)) * -.1
+        contact = np.zeros(len(pos), dtype=bool)
+        contact[-40:] = True
+        pos[endpoint, 2] = -.04
+        pos[-1, 2] = -.05
+        result = measure_clip(pos, vz, contact, np.zeros(3), endpoint, True)
+        self.assertTrue(result["hold_1s_pass"])
+        self.assertEqual(result["final_pos_cm"], 4.)
+        self.assertEqual(result["final_z_lag_cm"], -4.)
+        self.assertAlmostEqual(result["final_vz_mps"], -.7)
+        self.assertEqual(result["hold_1s_z_drop_cm"], -5.)
+        self.assertEqual(result["hold_1s_contact_frac"], .8)
+        self.assertFalse(measure_clip(pos, vz, contact, np.zeros(3), endpoint, False)["hold_1s_pass"])
+        pos[endpoint + 2, 0] = .21
+        result = measure_clip(pos, vz, contact, np.zeros(3), endpoint, True)
+        self.assertFalse(result["hold_1s_pass"])
+        self.assertEqual(result["hold_1s_early_fail_step"], 2)
+        with self.assertRaises(ValueError):
+            measure_clip(pos[:-1], vz[:-1], contact[:-1], np.zeros(3), endpoint, True)
 
     def test_native_and_imagined_o1_targets(self):
         self.reset()

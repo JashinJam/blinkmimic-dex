@@ -35,7 +35,77 @@ def fold_commands(hand: FoldedHand, model, qpos: np.ndarray, frames: int):
     return wrist[indices], fingers[indices], indices, error
 
 
-def sample(source: dict, out: Path, hand: FoldedHand, release):
+def shortest_slerp(start, target, alpha):
+    dot = np.dot(start, target)
+    if dot < 0:
+        target, dot = -target, -dot
+    tangent = target - dot * start
+    length = np.linalg.norm(tangent)
+    if length <= np.finfo(start.dtype).eps:
+        return start
+    angle = alpha * np.arctan2(length, dot)
+    result = np.cos(angle) * start + np.sin(angle) * (tangent / length)
+    return result / np.linalg.norm(result)
+
+
+def smooth_commands(wrist, fingers, alpha):
+    """Two causal EMA stages. Rotation stages interpolate on the shortest arc."""
+    if not 0 < alpha <= 1:
+        raise ValueError("causal filter alpha must be in (0, 1]")
+    positions_and_joints = np.concatenate((wrist[:, :3], fingers), axis=1).astype(np.float64)
+    raw_quats = wrist[:, 3:].astype(np.float64)
+    raw_quats /= np.linalg.norm(raw_quats, axis=1, keepdims=True)
+    smooth = positions_and_joints.copy()
+    smooth_quats = raw_quats.copy()
+    stage1 = stage2 = smooth[0].copy()
+    rotation1 = rotation2 = smooth_quats[0].copy()
+    for frame in range(1, len(wrist)):
+        stage1 = stage1 + alpha * (positions_and_joints[frame] - stage1)
+        stage2 = stage2 + alpha * (stage1 - stage2)
+        rotation1 = shortest_slerp(rotation1, raw_quats[frame], alpha)
+        rotation2 = shortest_slerp(rotation2, rotation1, alpha)
+        smooth[frame] = stage2
+        smooth_quats[frame] = rotation2
+    result = np.column_stack((smooth[:, :3], smooth_quats)).astype(wrist.dtype)
+    joints = smooth[:, 3:].astype(fingers.dtype)
+    result[0] = wrist[0]
+    joints[0] = fingers[0]
+    return result, joints
+
+
+def future_perturbation_difference(wrist, fingers, indices, alpha):
+    expected = smooth_commands(wrist, fingers, alpha)
+    difference = 0.
+    for cutoff in {0, len(wrist) // 2, len(wrist) - 2}:
+        future = indices > indices[cutoff]
+        shifted_wrist = wrist.copy()
+        shifted_fingers = fingers.copy()
+        shifted_wrist[future, :3] += .5
+        shifted_wrist[future, 3:] = np.roll(shifted_wrist[future, 3:], 1, axis=1)
+        shifted_fingers[future] -= .5
+        shifted = smooth_commands(shifted_wrist, shifted_fingers, alpha)
+        difference = max(difference, *(float(np.abs(a[:cutoff+1] - b[:cutoff+1]).max())
+                                       for a, b in zip(expected, shifted)))
+    return difference
+
+
+def wrist_dynamics(position):
+    """Use the destination control tick for each displacement's modulo group."""
+    position = position.astype(np.float64)
+    step = np.linalg.norm(np.diff(position, axis=0), axis=1) * 1000
+    phase = np.arange(1, len(position)) % 4
+    return (np.linalg.norm(np.diff(position, n=2, axis=0), axis=1) * 1000,
+            [step[phase == i] for i in range(4)])
+
+
+def motion_summary(values):
+    d2, phase_steps = zip(*values)
+    phases = [float(np.concatenate(phase).mean()) for phase in zip(*phase_steps)]
+    return dict(wrist_d2_mm=float(np.concatenate(d2).mean()), mod4_step_mean_mm=phases,
+                mod4_ratio=max(phases) / min(phases) if min(phases) else None)
+
+
+def sample(source: dict, out: Path, hand: FoldedHand, release, causal_filter="none", alpha=.45):
     clip = source["clip"]
     ik, scene, mano = (canonical_file(source[key]) for key in ("kinematic_npz_path","source_scene","mano_path"))
     require(all(path.is_relative_to(FULL_ROOT) for path in (ik, scene, mano)), "not_a_verified_SPIDER_release")
@@ -54,11 +124,21 @@ def sample(source: dict, out: Path, hand: FoldedHand, release):
         published_frequency = float(data["frequency"])
         qpos = data["qpos"]
     wrist, q_geo, indices, fk = fold_commands(hand, model, qpos, n)
+    raw_dynamics = wrist_dynamics(wrist[:, :3])
+    metadata, checks = {}, {}
+    if causal_filter == "cascaded_ema":
+        raw_wrist, raw_q = wrist, q_geo
+        wrist, q_geo = smooth_commands(raw_wrist, raw_q, alpha)
+        checks = dict(
+            future_perturbation_max_diff=future_perturbation_difference(raw_wrist, raw_q, indices, alpha),
+            frame_0_max_diff=max(float(np.abs(wrist[0] - raw_wrist[0]).max()),
+                                 float(np.abs(q_geo[0] - raw_q[0]).max())))
+        metadata = dict(causal_filter=causal_filter, causal_filter_alpha=alpha)
     output = out / "commands" / f"{clip}.npz"
     np.savez_compressed(output, command_rate_hz=CONTROL_HZ, command_source_rate_hz=KINEMATIC_HZ,
                         source_frame_count=len(qpos), control_tick=np.arange(n, dtype=np.int64),
                         human_source_frame=indices, command_root_pos=wrist[:, :3],
-                        command_root_quat_wxyz=wrist[:, 3:], command_q_geo=q_geo)
+                        command_root_quat_wxyz=wrist[:, 3:], command_q_geo=q_geo, **metadata)
     link = out / "motions" / f"{clip}.npz"
     if not link.exists():
         link.symlink_to(motion)
@@ -76,12 +156,14 @@ def sample(source: dict, out: Path, hand: FoldedHand, release):
         "initial": differences(translation[:1], rotation[:1], fingers[:1]),
         "dynamic": differences((translation-translation[0])[1:], rotation[1:] * rotation[0].inv(),
                                (fingers-fingers[0])[1:]),
+        "raw_dynamics": raw_dynamics,
+        "command_dynamics": wrist_dynamics(wrist[:, :3]),
     }
     row = dict(clip=clip, frames=n, source_frames=len(qpos), fk_tip_max_mm=fk*1000,
                q_geo0_object_penetration_mm=depth_obj*1000, q_geo0_support_penetration_mm=depth_table*1000,
                command_sha256=sha256(output), kinematic_sha256=sha256(ik), scene_sha256=sha256(scene),
                release_ref_dt=source_row["ref_dt"], npz_frequency_metadata=published_frequency,
-               hold_last_frames=int(np.count_nonzero(np.arange(n)//4 >= len(qpos))))
+               hold_last_frames=int(np.count_nonzero(np.arange(n)//4 >= len(qpos))), **checks)
     print(clip, f"FK={row['fk_tip_max_mm']:.6f}mm", f"initial={1000*depth_obj:.2f}/{1000*depth_table:.2f}mm",
           flush=True)
     return row, metrics
@@ -98,7 +180,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--frozen", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--causal_filter", choices=("none", "cascaded_ema"), default="none")
+    parser.add_argument("--causal_filter_alpha", type=float, default=.45)
     args = parser.parse_args()
+    if not 0 < args.causal_filter_alpha <= 1:
+        parser.error("--causal_filter_alpha must be in (0, 1]")
     root = writable_output(args.output)
     split_rows = {}
     for split, expected, n_objects in (("train",29,24),("holdout",6,6)):
@@ -123,15 +209,17 @@ def main():
     release = {row["path"]: row for row in read_json(FULL_ROOT/"manifest.json")["runs"]
                if row["robot_type"] == "sharpa"}
     hand = FoldedHand.native()
-    summary, all_rows = {}, []
+    summary, all_rows, all_metrics = {}, [], []
     for split, rows in split_rows.items():
         folder = root/split
         for name in ("motions","commands"):
             (folder/name).mkdir(parents=True, exist_ok=True)
         write_rows(root/f"{split}_candidates.csv", rows)
         write_rows(folder/"context_manifest.csv", rows, ("clip","context_xml"))
-        results, metrics = zip(*(sample(row, folder, hand, release) for row in rows))
+        results, metrics = zip(*(sample(row, folder, hand, release, args.causal_filter, args.causal_filter_alpha)
+                                 for row in rows))
         all_rows.extend(dict(row, split=split) for row in results)
+        all_metrics.extend(metrics)
         summary[split] = dict(clips=len(rows), objects=len({r["object_id"] for r in rows}),
                               fk_tip_max_mm=max(r["fk_tip_max_mm"] for r in results),
                               max_object_penetration_mm=max(r["q_geo0_object_penetration_mm"] for r in results),
@@ -150,6 +238,44 @@ def main():
                       f"手物 / 手与支承面最大穿透 {val['max_object_penetration_mm']:.2f} / "
                       f"{val['max_support_penetration_mm']:.2f} mm，分别有 "
                       f"{val['object_over_15mm']} 条超过 15 mm、{val['support_over_5mm']} 条超过 5 mm。")
+    if args.causal_filter == "cascaded_ema":
+        raw = motion_summary([m["raw_dynamics"] for m in all_metrics])
+        filtered = motion_summary([m["command_dynamics"] for m in all_metrics])
+        wrist_p90 = float(np.percentile(np.concatenate([m["total"]["wrist_mm"] for m in all_metrics]), 90))
+        future_difference = max(row["future_perturbation_max_diff"] for row in all_rows)
+        first_difference = max(row["frame_0_max_diff"] for row in all_rows)
+        object_depth = max(row["q_geo0_object_penetration_mm"] for row in all_rows)
+        support_depth = max(row["q_geo0_support_penetration_mm"] for row in all_rows)
+        smoothness_ratio = filtered["mod4_ratio"]
+        gates = dict(causal=future_difference == 0., wrist_d2=filtered["wrist_d2_mm"] < 2.,
+                     mod4_ratio=smoothness_ratio is not None and smoothness_ratio < 1.5,
+                     teacher_p90=wrist_p90 <= 80.,
+                     initial_pose=first_difference == 0. and object_depth <= 1.32 and support_depth == 0.)
+        summary["smoothing"] = dict(
+            alpha=args.causal_filter_alpha, raw=raw, filtered=filtered, wrist_teacher_p90_mm=wrist_p90,
+            future_perturbation_max_diff=future_difference, frame_0_max_diff=first_difference,
+            initial_object_penetration_mm=object_depth, initial_support_penetration_mm=support_depth,
+            gates=gates, released=all(gates.values()))
+        report.extend(("", "## 平滑命令放行检查", "",
+                       f"两级因果指数移动平均系数为 {args.causal_filter_alpha:g}。"
+                       "35 条轨迹按有效帧汇总。每步位移以到达的 50 Hz 控制帧计入模 4 分组。",
+                       "", "| 检查 | 实测 | 门槛 | 结果 |", "|---|---:|---:|:---|"))
+        checks = (
+            ("causal", "扰动未来源样本后过去指令的最大差", f"{future_difference:.1f}", "等于 0.0"),
+            ("wrist_d2", "腕位置二阶差分均值", f"{filtered['wrist_d2_mm']:.3f} mm", "< 2.0 mm"),
+            ("mod4_ratio", "四组步长均值的最大 / 最小值",
+             f"{smoothness_ratio:.3f}×" if smoothness_ratio is not None else "未定义", "< 1.5×"),
+            ("teacher_p90", "相对离线物理参考的腕位置差 p90", f"{wrist_p90:.2f} mm", "≤ 80 mm"),
+            ("initial_pose", "第 0 帧命令变化、手物穿透、穿桌深度",
+             f"{first_difference:.1f} / {object_depth:.3f} mm / {support_depth:.3f} mm",
+             "0.0 / ≤ 1.32 mm / 0.00 mm"),
+        )
+        for key, name, value, threshold in checks:
+            report.append(f"| {name} | {value} | {threshold} | {'通过' if gates[key] else '未通过'} |")
+        phases = " / ".join(f"{v:.3f}" for v in filtered["mod4_step_mean_mm"])
+        report.extend(("", f"平滑后的模 4 步长均值依次为 {phases} mm。"
+                       f"原始零阶保持指令在同一全帧集合的腕部二阶差分均值为 {raw['wrist_d2_mm']:.3f} mm。",
+                       f"综合结论为{'放行' if all(gates.values()) else '未放行'}。"))
     report.extend(("", "[逐条碰撞与哈希](o1_command_metrics.csv)"))
     write_rows(root/"o1_command_metrics.csv", all_rows)
     (root/"o1_command_summary.json").write_text(json.dumps(summary, indent=2)+"\n")
