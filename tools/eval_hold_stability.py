@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import csv
 from dataclasses import replace
+import hashlib
 import json
 from pathlib import Path
 import runpy
@@ -22,6 +23,34 @@ from blinkmimic.motion import CONTROL_DT
 HOLD_STEPS = 50
 EARLY_FAIL_M = .20
 HOLD_ERROR_M = .05
+
+
+def checkpoint_for_nominal_commands(checkpoint, evaluation_commands):
+    """Verify the training cache and its nominal prefix before loading the Actor."""
+    saved = checkpoint["args"]
+    training_commands = Path(saved["human_command_dir"])
+    if training_commands.name != "commands_train_hold50":
+        raise ValueError("nominal prefix verification requires a train-only hold50 checkpoint")
+    hashes = dict(saved["human_command_sha256"])
+    for nominal_path in sorted(Path(evaluation_commands).glob("*.npz")):
+        name = nominal_path.stem
+        if name not in hashes:
+            continue
+        training_path = training_commands / nominal_path.name
+        if hashlib.sha256(training_path.read_bytes()).hexdigest() != hashes[name]:
+            raise ValueError(f"{name}: hold training command hash differs from the checkpoint")
+        with np.load(training_path, allow_pickle=False) as train, np.load(nominal_path, allow_pickle=False) as nominal:
+            n = len(nominal["control_tick"])
+            if (len(train["control_tick"]) != n + HOLD_STEPS or int(train["nominal_control_frames"]) != n
+                    or int(train["hold_frames"]) != HOLD_STEPS or int(nominal["hold_frames"]) != 0):
+                raise ValueError(f"{name}: invalid original and extended command lengths")
+            for field in ("command_root_pos", "command_root_quat_wxyz", "command_q_geo",
+                          "human_source_frame", "control_tick"):
+                expected, actual = train[field][:n], nominal[field]
+                if expected.dtype != actual.dtype or expected.shape != actual.shape or expected.tobytes() != actual.tobytes():
+                    raise ValueError(f"{name}: nominal {field} differs from the checkpoint's training prefix")
+        hashes[name] = hashlib.sha256(nominal_path.read_bytes()).hexdigest()
+    return dict(checkpoint, args=dict(saved, human_command_sha256=hashes))
 
 
 def extend_motion(motion, steps):
@@ -103,6 +132,8 @@ def run(args):
             module = runpy.run_module("blinkmimic.evaluate", run_name="__main__")
     env = module["env"]
     ck = torch.load(args.ckpt, map_location=env.device, weights_only=True)
+    if args.nominal_from_hold50:
+        ck = checkpoint_for_nominal_commands(ck, args.human_command_dir)
     if not ck["args"].get("causal_goal"):
         raise ValueError("hold replay requires a checkpoint using causal goal history")
     model = env.sim.mj_model
@@ -178,9 +209,13 @@ def main():
     parser.add_argument("--human_command_dir", type=Path)
     parser.add_argument("--eval_init_human_command", action="store_true")
     parser.add_argument("--live_policy", action="store_true")
+    parser.add_argument("--nominal_from_hold50", action="store_true",
+                        help="verify unextended inputs against the checkpoint's extended training command prefix")
     args = parser.parse_args()
     if args.eval_init_human_command != (args.human_command_dir is not None):
         parser.error("O1 evaluation requires --human_command_dir and --eval_init_human_command together")
+    if args.nominal_from_hold50 and not args.eval_init_human_command:
+        parser.error("--nominal_from_hold50 requires --eval_init_human_command")
     if args.output.exists():
         parser.error("--output must be a new directory")
     run(args)

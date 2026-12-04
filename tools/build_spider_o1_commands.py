@@ -17,6 +17,9 @@ from curate_clean_dataset import penetration
 
 KINEMATIC_HZ = 12.5
 CONTROL_HZ = 50
+HOLD_FRAMES = 50
+HOLD_ALPHAS = (.35, .30, .28, .25)
+TEACHER_POSES = ("root_pos", "root_quat_wxyz", "joint_pos", "object_pos", "object_quat_wxyz")
 
 
 def causal_indices(frames: int, source_frames: int) -> np.ndarray:
@@ -105,6 +108,155 @@ def motion_summary(values):
                 mod4_ratio=max(phases) / min(phases) if min(phases) else None)
 
 
+def append_static_tail(values, frames=HOLD_FRAMES):
+    return np.concatenate((values, np.repeat(values[-1:], frames, axis=0)))
+
+
+def hold_command_cache(raw, alpha, hold_frames=0):
+    wrist = np.column_stack((raw["command_root_pos"], raw["command_root_quat_wxyz"]))
+    fingers = raw["command_q_geo"]
+    source_count = int(raw["source_frame_count"])
+    if hold_frames:
+        # The extension is a pause of the last *observed* sample, even if the
+        # actual source file contains additional samples past the physical clip.
+        source_count = int(raw["human_source_frame"][-1]) + 1
+        wrist = append_static_tail(wrist, hold_frames)
+        fingers = append_static_tail(fingers, hold_frames)
+    poses, joints = smooth_commands(wrist, fingers, alpha)
+    return dict(
+        command_rate_hz=raw["command_rate_hz"], command_source_rate_hz=raw["command_source_rate_hz"],
+        source_frame_count=np.array(source_count), original_source_frame_count=raw["source_frame_count"],
+        control_tick=np.arange(len(poses), dtype=np.int64),
+        human_source_frame=causal_indices(len(poses), source_count),
+        command_root_pos=poses[:, :3], command_root_quat_wxyz=poses[:, 3:], command_q_geo=joints,
+        causal_filter="cascaded_ema", causal_filter_alpha=alpha,
+        nominal_control_frames=len(raw["control_tick"]), hold_frames=hold_frames,
+    )
+
+
+def hold_teacher(teacher, nominal_frames):
+    fps = float(teacher["fps"])
+    require(fps == CONTROL_HZ, "hold teacher must be 50 Hz")
+    result = {key: teacher[key] for key in teacher.files if key not in (*TEACHER_POSES, "finger_ctrl", "source_fps_time")}
+    result.update({key: append_static_tail(teacher[key][:nominal_frames]) for key in TEACHER_POSES})
+    ticks = int(np.floor((len(result["joint_pos"]) - 1) / fps / .02)) + 1
+    require(ticks == nominal_frames + HOLD_FRAMES, "hold extension does not match native MotionLib clock")
+    result.update(nominal_control_frames=nominal_frames, hold_frames=HOLD_FRAMES)
+    return result
+
+
+def scan_and_build_hold(frozen, root):
+    entries = []
+    with (frozen/"o1_command_metrics.csv").open(newline="") as stream:
+        raw_hashes = {(r["split"], r["clip"]): r["command_sha256"] for r in csv.DictReader(stream)}
+    for split, count, objects in (("train", 29, 24), ("holdout", 6, 6)):
+        with (frozen/f"{split}_candidates.csv").open(newline="") as stream:
+            sources = list(csv.DictReader(stream))
+        require(len(sources) == len({r["clip"] for r in sources}) == count
+                and len({r["object_id"] for r in sources}) == objects
+                and all(r["o1_lineage_status"] == "verified" for r in sources), f"{split} coverage")
+        write_rows(root/f"{split}_candidates.csv", sources)
+        (root/split).mkdir(exist_ok=True)
+        write_rows(root/split/"context_manifest.csv", sources, ("clip", "context_xml"))
+        for row in sources:
+            name = row["clip"]
+            path = frozen/split/"commands"/f"{name}.npz"
+            motion_path = (frozen/split/"motions"/path.name).resolve()
+            require(sha256(path) == raw_hashes[split, name] and sha256(motion_path) == row["motion_sha256"],
+                    f"{name}: frozen input identity")
+            with np.load(path, allow_pickle=False) as archive:
+                raw = dict(archive)
+            n = len(raw["control_tick"])
+            wrist = np.column_stack((raw["command_root_pos"], raw["command_root_quat_wxyz"]))
+            with np.load(motion_path, allow_pickle=False) as teacher:
+                ref = teacher["root_pos"][:n]
+                obj = np.r_[teacher["object_pos"][0], teacher["object_quat_wxyz"][0]]
+            depths = penetration(np.r_[wrist[0], raw["command_q_geo"][0], obj][None],
+                                 row["object_mjcf"], row["context_xml"])
+            entries.append(dict(split=split, row=row, raw=raw, wrist=wrist, ref=ref,
+                                motion_path=motion_path, depths_mm=np.asarray(depths) * 1000))
+    ids = [{e["row"]["object_id"] for e in entries if e["split"] == split} for split in ("train", "holdout")]
+    require(ids[0].isdisjoint(ids[1]), "holdout_object_overlap")
+    depth_obj, depth_table = np.max([e["depths_mm"] for e in entries], axis=0)
+    raw_dynamics = motion_summary([wrist_dynamics(e["wrist"][:, :3]) for e in entries])
+    candidates = []
+    for alpha in HOLD_ALPHAS:
+        distances, dynamics = [], []
+        causal, initial = 0., 0.
+        for e in entries:
+            raw, wrist = e["raw"], e["wrist"]
+            out = hold_command_cache(raw, alpha)
+            p = out["command_root_pos"]
+            distances.extend(np.linalg.norm(p.astype(np.float64) - e["ref"], axis=1) * 1000)
+            dynamics.append(wrist_dynamics(p))
+            causal = max(causal, future_perturbation_difference(wrist, raw["command_q_geo"],
+                                                               raw["human_source_frame"], alpha))
+            for field in ("command_root_pos", "command_root_quat_wxyz", "command_q_geo"):
+                initial = max(initial, float(np.abs(out[field][0] - raw[field][0]).max()))
+        metrics = motion_summary(dynamics)
+        p90 = float(np.percentile(distances, 90))
+        ratio = metrics["mod4_ratio"]
+        passed = (causal == 0. and metrics["wrist_d2_mm"] < 2. and ratio is not None and ratio < 1.5
+                  and p90 <= 80. and initial == 0. and depth_obj <= 1.32 and depth_table == 0.)
+        candidates.append(dict(alpha=alpha, future_max_diff=causal, initial_max_diff=initial,
+                               wrist_teacher_p90_mm=p90, **metrics, passed=bool(passed)))
+    winner = next((r for r in candidates if r["passed"]), None)
+    summary = dict(raw=raw_dynamics, candidates=candidates, selected=winner, released=winner is not None,
+                   max_initial_hand_object_mm=float(depth_obj), max_initial_support_mm=float(depth_table))
+    (root/"o1_command_summary.json").write_text(json.dumps(summary, indent=2)+"\n")
+    report = [
+        "# O1-Smooth+Hold 命令验收", "",
+        "扫描在 29 条训练与 6 条互斥留出原长命令上完成。步长按到达帧号对 4 取余，统计按帧汇总。"
+        "使用原始 SPIDER 官方运动学姿态生成的 50 Hz 零阶保持命令。", "",
+        "| 系数 α | 未来帧扰动最大差 | 腕二阶差分 mm | 模 4 步长比 | 腕偏差 p90 mm | 第 0 帧最大差 | 放行 |",
+        "|---:|---:|---:|---:|---:|---:|:---|",
+    ]
+    for row in candidates:
+        report.append(f"| {row['alpha']:.2f} | {row['future_max_diff']:.1f} | {row['wrist_d2_mm']:.3f} | "
+                      f"{row['mod4_ratio']:.3f}× | {row['wrist_teacher_p90_mm']:.2f} | "
+                      f"{row['initial_max_diff']:.1f} | {'通过' if row['passed'] else '未通过'} |")
+    report.extend(("", f"第 0 帧手物最大穿透 {depth_obj:.3f} mm，穿桌 {depth_table:.3f} mm。",
+                   f"原始零阶保持命令的腕二阶差分均值 {raw_dynamics['wrist_d2_mm']:.3f} mm。"))
+    if winner is None:
+        (root/"o1_command_report.md").write_text("\n".join(report + ["", "四档均未通过。"])+"\n")
+        return
+    alpha = winner["alpha"]
+    report.extend(("", f"锁定通过门槛的最大系数 **{alpha:.2f}**。模 4 位移均值依次为 "
+                   + " / ".join(f"{x:.3f}" for x in winner["mod4_step_mean_mm"]) + " mm。",
+                   "训练用物理参考重复末姿态 50 帧。几何腕指命令先重复原始末帧 50 次再整体平滑，"
+                   "前段与原长评测命令逐字节一致。评测仍使用原长度。"))
+    (root/"objects").symlink_to((frozen/"objects").resolve(), target_is_directory=True)
+    for folder in ("train/motions_eval", "train/commands_eval", "holdout/motions_eval", "holdout/commands_eval",
+                   "motions_train_hold50", "commands_train_hold50"):
+        (root/folder).mkdir()
+    manifest = []
+    for e in entries:
+        split, name, raw = e["split"], e["row"]["clip"], e["raw"]
+        file = f"{name}.npz"
+        eval_cache, eval_motion = root/split/"commands_eval"/file, root/split/"motions_eval"/file
+        eval_motion.symlink_to(e["motion_path"])
+        nominal = hold_command_cache(raw, alpha)
+        np.savez_compressed(eval_cache, **nominal)
+        n = len(raw["control_tick"])
+        row = dict(split=split, clip=name, object_id=e["row"]["object_id"], nominal_frames=n,
+                   evaluation_cache_sha256=sha256(eval_cache), source_motion_sha256=e["row"]["motion_sha256"],
+                   training_frames="", training_cache_sha256="", training_motion_sha256="")
+        if split == "train":
+            train_cache, train_motion = root/"commands_train_hold50"/file, root/"motions_train_hold50"/file
+            extended = hold_command_cache(raw, alpha, HOLD_FRAMES)
+            for key in ("command_root_pos", "command_root_quat_wxyz", "command_q_geo", "human_source_frame", "control_tick"):
+                require(extended[key][:n].tobytes() == nominal[key].tobytes(), f"{name}: evaluation prefix mismatch")
+            with np.load(e["motion_path"], allow_pickle=False) as teacher:
+                np.savez_compressed(train_motion, **hold_teacher(teacher, n))
+            np.savez_compressed(train_cache, **extended)
+            row.update(training_frames=n+HOLD_FRAMES, training_cache_sha256=sha256(train_cache),
+                       training_motion_sha256=sha256(train_motion))
+        manifest.append(row)
+    write_rows(root/"hold50_manifest.csv", manifest)
+    report.extend(("", "[样本长度与内容校验值](hold50_manifest.csv)"))
+    (root/"o1_command_report.md").write_text("\n".join(report)+"\n")
+
+
 def sample(source: dict, out: Path, hand: FoldedHand, release, causal_filter="none", alpha=.45):
     clip = source["clip"]
     ik, scene, mano = (canonical_file(source[key]) for key in ("kinematic_npz_path","source_scene","mano_path"))
@@ -182,10 +334,14 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--causal_filter", choices=("none", "cascaded_ema"), default="none")
     parser.add_argument("--causal_filter_alpha", type=float, default=.45)
+    parser.add_argument("--scan_hold50", action="store_true", help="select a filter on frozen ZOH commands and build train-only tails")
     args = parser.parse_args()
     if not 0 < args.causal_filter_alpha <= 1:
         parser.error("--causal_filter_alpha must be in (0, 1]")
     root = writable_output(args.output)
+    if args.scan_hold50:
+        scan_and_build_hold(args.frozen, root)
+        return
     split_rows = {}
     for split, expected, n_objects in (("train",29,24),("holdout",6,6)):
         with (args.frozen / f"{split}_candidates.csv").open(newline="") as stream:

@@ -3,8 +3,10 @@
 import argparse
 import ast
 import csv
+import hashlib
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -25,9 +27,9 @@ from blinkmimic.networks import Policy, WorldModel
 from blinkmimic.robot import get_robot
 from blinkmimic.rotations import so3_exp
 from blinkmimic.training_context import finger_pd_target, imagined_action
-from build_spider_o1_commands import fold_commands, smooth_commands
+from build_spider_o1_commands import fold_commands, hold_command_cache, hold_teacher, smooth_commands
 from convert_spider_sharpa import FoldedHand
-from eval_hold_stability import HOLD_STEPS, extend_motion, measure_clip
+from eval_hold_stability import HOLD_STEPS, checkpoint_for_nominal_commands, extend_motion, measure_clip
 
 
 LIMITS = .08, .5236
@@ -203,6 +205,65 @@ class O1Tests(unittest.TestCase):
         self.assertEqual(result["hold_1s_early_fail_step"], 2)
         with self.assertRaises(ValueError):
             measure_clip(pos[:-1], vz[:-1], contact[:-1], np.zeros(3), endpoint, True)
+
+    def test_train_only_hold_seam_causality_and_original_checkpoint_prefix(self):
+        name = self.motion.names[0]
+        with np.load(opts.run/"train/commands"/f"{name}.npz", allow_pickle=False) as cache:
+            raw = dict(cache)
+        alpha = .35
+        nominal = hold_command_cache(raw, alpha)
+        extended = hold_command_cache(raw, alpha, HOLD_STEPS)
+        n = len(nominal["control_tick"])
+        fields = ("command_root_pos", "command_root_quat_wxyz", "command_q_geo")
+        for key in (*fields, "control_tick", "human_source_frame"):
+            self.assertEqual(extended[key][:n].tobytes(), nominal[key].tobytes())
+        self.assertTrue(np.all(extended["human_source_frame"][n:] == raw["human_source_frame"][-1]))
+        for key in ("command_root_pos", "command_q_geo"):
+            samples = raw[key].astype(np.float64)
+            stage1 = samples[0]
+            for sample in np.concatenate((samples[1:], samples[-1:])):
+                stage1 = stage1 + alpha * (sample - stage1)
+            expected_seam = nominal[key][-1] + alpha * (stage1 - nominal[key][-1])
+            np.testing.assert_allclose(extended[key][n], expected_seam, atol=1e-7, rtol=0)
+            np.testing.assert_allclose(extended[key][-1], raw[key][-1], atol=1e-6, rtol=0)
+        tail_wrist = np.column_stack((raw[fields[0]], raw[fields[1]]))
+        tail_wrist = np.concatenate((tail_wrist, np.repeat(tail_wrist[-1:], HOLD_STEPS, axis=0)))
+        tail_q = np.concatenate((raw[fields[2]], np.repeat(raw[fields[2]][-1:], HOLD_STEPS, axis=0)))
+        tail_wrist[n+1:, :3] += .3
+        tail_wrist[n+1:, 3:] = np.roll(tail_wrist[n+1:, 3:], 1, axis=1)
+        tail_q[n+1:] -= .2
+        wrist, joints = smooth_commands(tail_wrist, tail_q, alpha)
+        for expected, actual in zip((extended[key] for key in fields), (wrist[:, :3], wrist[:, 3:], joints)):
+            self.assertEqual(expected[:n+1].tobytes(), actual[:n+1].tobytes())
+        with TemporaryDirectory() as temp:
+            folder = Path(temp)
+            training_dir, evaluation_dir = folder/"commands_train_hold50", folder/"commands_eval"
+            training_dir.mkdir(), evaluation_dir.mkdir()
+            training_path, evaluation_path = training_dir/f"{name}.npz", evaluation_dir/f"{name}.npz"
+            np.savez_compressed(training_path, **extended)
+            np.savez_compressed(evaluation_path, **nominal)
+            checkpoint = dict(args=dict(human_command_dir=str(training_dir),
+                                        human_command_sha256={name: hashlib.sha256(training_path.read_bytes()).hexdigest()}))
+            adapted = checkpoint_for_nominal_commands(checkpoint, evaluation_dir)
+            self.assertEqual(adapted["args"]["human_command_sha256"][name],
+                             hashlib.sha256(evaluation_path.read_bytes()).hexdigest())
+            self.assertNotEqual(adapted["args"]["human_command_sha256"], checkpoint["args"]["human_command_sha256"])
+            nominal["command_q_geo"][1, 0] += .01
+            np.savez_compressed(evaluation_path, **nominal)
+            with self.assertRaisesRegex(ValueError, "differs from the checkpoint"):
+                checkpoint_for_nominal_commands(checkpoint, evaluation_dir)
+
+            teacher_path = folder/"teacher.npz"
+            with np.load(self.file, allow_pickle=False) as archive:
+                train_teacher = hold_teacher(archive, n)
+                for key in ("root_pos", "root_quat_wxyz", "joint_pos", "object_pos", "object_quat_wxyz"):
+                    np.testing.assert_array_equal(train_teacher[key][n-1:],
+                                                  np.repeat(archive[key][n-1:n], HOLD_STEPS+1, axis=0))
+            np.savez_compressed(teacher_path, **train_teacher)
+            motion = MotionLib([str(teacher_path)], self.kin, "cpu", self.robot.load_motion, causal_goal=True)
+            self.assertEqual(motion.clip_len.tolist(), [n + HOLD_STEPS])
+            for v in (motion.root_v, motion.root_w, motion.qd, motion.object_v, motion.object_w):
+                torch.testing.assert_close(v[n:], torch.zeros_like(v[n:]), rtol=0, atol=1e-5)
 
     def test_native_and_imagined_o1_targets(self):
         self.reset()
