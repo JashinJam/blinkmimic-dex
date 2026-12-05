@@ -168,7 +168,8 @@ class MDP:
                  include_root_position_error: bool = False,
                  task_object_fail_m: float | None = None, wrist_residual: bool = False,
                  wrist_translation_limit: float = WRIST_TRANSLATION,
-                 wrist_rotation_limit: float = WRIST_ROTATION):  # fmt: skip
+                 wrist_rotation_limit: float = WRIST_ROTATION,
+                 proprio_only: bool = False):  # fmt: skip
         self.kin, self.motion, self.cfg = kin, motion, cfg
         self.kinematic_root = getattr(kin, "kinematic_root", False)
         self.task_object_fail_m = task_object_fail_m
@@ -182,12 +183,15 @@ class MDP:
         self.set_wrist_limits(wrist_translation_limit, wrist_rotation_limit)
         self.action_dim = J + WRIST_DIM if wrist_residual else J
         self.include_root_position_error = include_root_position_error
+        self.proprio_only = proprio_only
         self.obs_dim, self.xi_dim = obs_dim(J, include_root_position_error, self.action_dim), xi_dim
+        if proprio_only:
+            self.obs_dim -= 6 + (3 if include_root_position_error else 0)
         self.critic_extra = J + len(kin.tracked_idx) * 3 + 3 + 6 + self.xi_dim
         if self.full_wrist_reference:
             self.critic_extra += 9  # world wrist position and full 6D rotation
-        self.obs_noise = obs_noise(sensing, J, include_root_position_error, self.action_dim).to(dev)
-        self.obs_scale = obs_scale(J, include_root_position_error, self.action_dim).to(dev)
+        self.obs_noise = obs_noise(sensing, J, include_root_position_error, self.action_dim)[:self.obs_dim].to(dev)
+        self.obs_scale = obs_scale(J, include_root_position_error, self.action_dim)[:self.obs_dim].to(dev)
         # InstantTrack contact reward (training only): tracked-body indices of the feet, set by the trainer
         self.feet: list[int] = []
 
@@ -217,9 +221,12 @@ class MDP:
         Rt = R.transpose(-1, -2)
         dq0 = xi[..., 1 : 1 + q.shape[-1]]
         g_b = -R[..., 2, :]  # R^T (0,0,-1)
+        parts = (q - self.default_q - dq0, qd, mv3(Rt, w), g_b, a_prev)
+        if self.proprio_only:
+            return torch.cat(parts, -1)
         command_p, command_R = self.motion.command_root(f) if command_root is None else command_root
         rel = mat_to_6d(mm3(Rt, command_R))
-        parts = (q - self.default_q - dq0, qd, mv3(Rt, w), g_b, a_prev, rel)
+        parts += (rel,)
         if self.include_root_position_error:
             parts += (mv3(self.wrist_basis_t(R), command_p - p),)
         return torch.cat(parts, -1)

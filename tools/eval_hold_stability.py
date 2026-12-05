@@ -117,6 +117,9 @@ def measure_clip(pos, vz, contact, ref, final_index, strict_mt):
 
 
 def run(args):
+    ck = torch.load(args.ckpt, map_location="cpu", weights_only=True)
+    if args.nominal_from_hold50:
+        ck = checkpoint_for_nominal_commands(ck, args.human_command_dir)
     with TemporaryDirectory(prefix="blinkmimic-hold-") as tmp:
         native = ["blinkmimic.evaluate", "--robot", "sharpa", "--run_dir", tmp,
                   "--motion_dir", str(args.motion_dir), "--object_mjcf_dir", str(args.object_mjcf_dir),
@@ -128,12 +131,12 @@ def run(args):
             native += ["--human_command_dir", str(args.human_command_dir), "--eval_init_human_command"]
         if args.live_policy:
             native.append("--live_policy")
+        for flag in ("blind_actor", "tacdfm"):
+            if ck["args"].get(flag):
+                native.append("--" + flag)
         with patch.object(sys, "argv", native):
             module = runpy.run_module("blinkmimic.evaluate", run_name="__main__")
     env = module["env"]
-    ck = torch.load(args.ckpt, map_location=env.device, weights_only=True)
-    if args.nominal_from_hold50:
-        ck = checkpoint_for_nominal_commands(ck, args.human_command_dir)
     if not ck["args"].get("causal_goal"):
         raise ValueError("hold replay requires a checkpoint using causal goal history")
     model = env.sim.mj_model
@@ -164,7 +167,8 @@ def run(args):
         sim.done_eval |= sim.f == motion.clip_end
         position = sim.sim.data.qpos.gather(1, q_addresses[sim.active_object_index]) - sim.scene.env_origins
         vz = sim.sim.data.qvel.gather(1, z_addresses[sim.active_object_index, None]).squeeze(1)
-        rows.append((sim.f.clone(), position, vz, out["tactile1"].bool().any(-1)))
+        contact = out["contact_any"] if "contact_any" in out else out["tactile1"].bool().any(-1)
+        rows.append((sim.f.clone(), position, vz, contact))
         return out
 
     with patch.object(TrackingSim, "step", step_to_hold_end):

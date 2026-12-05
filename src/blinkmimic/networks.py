@@ -7,6 +7,7 @@ import torch.nn as nn
 
 from .mdp import inv_dim, invariant_features
 from .rotations import mat_to_6d, mm3, mv3, so3_exp, so3_log, yaw_mat
+from .tacdfm import PAD_DIM, RECON_DIM, PadContext
 
 
 def mlp(inp: int, hidden: list[int], out: int, act=nn.ELU, layer_norm: bool = False) -> nn.Sequential:
@@ -35,18 +36,24 @@ class RunningNorm(nn.Module):
     no_sync: bool = False
 
     @torch.no_grad()
-    def update(self, x: torch.Tensor):
+    def update(self, x: torch.Tensor, mask: torch.Tensor | None = None):
         x = x.reshape(-1, x.shape[-1]).float()
         if not RunningNorm.no_sync and self.count >= self.max_count:
             return
-        n = x.shape[0]
-        m, v = x.mean(0), x.var(0, unbiased=False)
-        tot = self.count + n
+        if mask is None:
+            n = x.shape[0]
+            m, v = x.mean(0), x.var(0, unbiased=False)
+        else:
+            selected = mask.reshape(-1, 1)
+            n = selected.sum()
+            m = torch.where(selected, x, 0.).sum(0)/n.clamp_min(1)
+            v = torch.where(selected, (x - m).square(), 0.).sum(0)/n.clamp_min(1)
+        tot = (self.count + n).clamp_min(1)
         delta = m - self.mean
         mean = self.mean + delta * n / tot
         var = (self.var * self.count + v * n + delta**2 * self.count * n / tot) / tot
-        if RunningNorm.no_sync:
-            live = self.count < self.max_count
+        if RunningNorm.no_sync or mask is not None:
+            live = (self.count < self.max_count) & (n > 0)
             self.mean.copy_(torch.where(live, mean, self.mean))
             self.var.copy_(torch.where(live, var, self.var))
             self.count.copy_(torch.where(live, tot, self.count))
@@ -84,7 +91,8 @@ class WorldModel(nn.Module):
                  contact_modes: bool = False, structured: bool = False, dt: float = 0.02,
                  object_state_dim: int = 0, object_rotation_geometry: bool = False,
                  action_dim: int | None = None, kinematic_wrist: bool = False,
-                 scene_ctx_dim: int = 0, dex_pd_target: bool = False, hand_object_dim: int = 0):  # fmt: skip
+                 scene_ctx_dim: int = 0, dex_pd_target: bool = False, hand_object_dim: int = 0,
+                 physical_tactile: bool = False):  # fmt: skip
         """``contact_modes`` (InstantTrack): the last layer predicts the two feet's next-step ground contact
         and one increment head per contact mode (flight, left, right, double support); the increment is the
         mixture of the heads weighted by the predicted mode probabilities, so each head stays smooth within
@@ -124,6 +132,23 @@ class WorldModel(nn.Module):
         # scale of the plain frame-local increments, used to normalize the training loss (equal to out_norm
         # unless ``structured`` changes what the network outputs)
         self.inc_norm = RunningNorm(self.out_dim, eps=1e-4)
+        self.tactile_head = None
+        self.tactile_input_norm = None
+        if physical_tactile:
+            if object_state_dim != 13 or not hand_object_dim:
+                raise ValueError("physical tactile prediction needs rigid object and next-state SDF features")
+            tactile_in = 2 * num_j + object_state_dim + hand_object_dim
+            self.tactile_input_norm = RunningNorm(tactile_in)
+            with torch.random.fork_rng(devices=[]):
+                self.tactile_head = mlp(tactile_in, [128, 64], PAD_DIM, act=nn.SiLU)
+
+    @staticmethod
+    def tactile_inputs(state, obj, hand_object):
+        return torch.cat((state[4], .1 * state[5], obj, hand_object), -1)
+
+    def predict_tactile(self, state, obj, hand_object):
+        features = self.tactile_input_norm(self.tactile_inputs(state, obj, hand_object))
+        return run_mlp(self.tactile_head, features)
 
     def inputs(self, S, a, a_prev, xi_n, object_state=None, *, reference_root=None, scene_ctx=None,
                pd_target=None, hand_object=None):
@@ -333,12 +358,16 @@ class Policy(nn.Module):
                  enc_hidden=(2048, 1024, 512, 256), dec_hidden=(2048, 1024, 512, 256), ref_skip=None,
                  context_dim: int = 0, context_input_dim: int = 0, context_hidden: int = 128,
                  context_z_dim: int = 32, context_target_dim: int = 13,
-                 object_state_dim: int = 0):  # fmt: skip
+                 object_state_dim: int = 0, physical_tactile: bool = False):  # fmt: skip
         super().__init__()
         self.hist = hist
         self.context_dim = int(context_dim)
         self.object_state_dim = int(object_state_dim)
-        if self.context_dim:
+        if physical_tactile:
+            if self.object_state_dim or not self.context_dim or ref_skip is not None:
+                raise ValueError("the physical tactile Actor requires causal external goals and zero object channels")
+            self.tactile_encoder = PadContext(context_hidden, context_z_dim)
+        elif self.context_dim:
             if context_input_dim <= 0:
                 raise ValueError("context_input_dim is required when context_dim is enabled")
             if self.context_dim != context_z_dim:
@@ -398,6 +427,24 @@ class Policy(nn.Module):
     def encode(self, goal: torch.Tensor) -> torch.Tensor:
         """Motion latent z from the goal features (reference only, independent of the robot state)."""
         return torch.tanh(run_mlp(self.enc, self.goal_norm(goal)))
+
+
+class TacReconstruction(nn.Module):
+    """Training-only decoder, owned by the trainer and saved separately from the Actor."""
+
+    def __init__(self, proprio_dim, latent_dim):
+        super().__init__()
+        self.decoder = mlp(proprio_dim + latent_dim, [128, 64], RECON_DIM, act=nn.SiLU)
+        self.target_norm = RunningNorm(RECON_DIM, eps=1e-4)
+
+    def forward(self, context, proprio):
+        return run_mlp(self.decoder, torch.cat((context, proprio), -1))
+
+    def loss(self, context, proprio, target, contacted, update=True):
+        if update:
+            self.target_norm.update(target, contacted)
+        error = (self(context, proprio) - self.target_norm(target)).square().mean(-1)
+        return torch.where(contacted, error, 0.).sum()/contacted.sum().clamp_min(1)
 
 
 # Switches of the development code that this release does not have, with their "off" value. Run arguments (args.json,

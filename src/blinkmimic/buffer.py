@@ -14,7 +14,7 @@ def assert_frame_indices(frames: torch.Tensor, frame_count: int, source: str) ->
 
 def fields(num_j: int, xi_dim: int, obs_dim: int | None = None, obs_state_dim: int | None = None,
            object_state_dim: int = 0, tactile_dim: int = 0, action_dim: int | None = None,
-           track_failures: bool = False) -> dict:
+           track_failures: bool = False, tactile_properties: bool = False) -> dict:
     action_dim = num_j if action_dim is None else action_dim
     out = {
         "s": (state_dim(num_j), torch.float32),
@@ -28,8 +28,9 @@ def fields(num_j: int, xi_dim: int, obs_dim: int | None = None, obs_state_dim: i
         "done": ((), torch.bool),
         "cut": ((), torch.bool),
     }
-    if obs_dim is not None:  # stateful sensing: the observation as seen and the sensing state after it
+    if obs_dim is not None:  # the observation exactly as seen during real collection
         out["o"] = (obs_dim, torch.float32)
+    if obs_state_dim is not None:  # stateful sensing filter state after the observation
         out["obs_state"] = (obs_state_dim, torch.float32)
     if object_state_dim:
         out["object_s"] = (object_state_dim, torch.float32)
@@ -37,6 +38,8 @@ def fields(num_j: int, xi_dim: int, obs_dim: int | None = None, obs_state_dim: i
     if tactile_dim:
         out["tactile"] = (tactile_dim, torch.float32)
         out["tactile1"] = (tactile_dim, torch.float32)
+    if tactile_properties:
+        out["tactile_properties"] = (4, torch.float32)
     if track_failures:
         out["failure"] = ((), torch.bool)
     return out
@@ -45,9 +48,11 @@ def fields(num_j: int, xi_dim: int, obs_dim: int | None = None, obs_state_dim: i
 class ReplayBuffer:
     def __init__(self, T: int, N: int, device: str, num_j: int, xi_dim: int, obs_dim: int | None = None,
                  obs_state_dim: int | None = None, object_state_dim: int = 0, tactile_dim: int = 0,
-                 action_dim: int | None = None, track_failures: bool = False):  # fmt: skip
+                 action_dim: int | None = None, track_failures: bool = False,
+                 tactile_properties: bool = False):  # fmt: skip
         self.T, self.N, self.device = T, N, device
-        self.fields = fields(num_j, xi_dim, obs_dim, obs_state_dim, object_state_dim, tactile_dim, action_dim, track_failures)
+        self.fields = fields(num_j, xi_dim, obs_dim, obs_state_dim, object_state_dim, tactile_dim, action_dim,
+                             track_failures, tactile_properties)
         self.data = {}
         for k, (shape, dt) in self.fields.items():
             shp = (T, N) + ((shape,) if isinstance(shape, int) else shape)
@@ -145,22 +150,28 @@ class ReplayBuffer:
         """Start points at the transitions (age, env) (age 0 = oldest) plus their observation history (oldest first)."""
         row = self._row(age)
         ep_step = self.data["ep_step"][row, env].long()
-        back = torch.arange(hist - 1, -1, -1, device=self.device)  # hist-1 ... 0
+        offsets = torch.arange(hist - 1, -1, -1, device=self.device)  # hist-1 ... 0
+        back = offsets
         back = torch.minimum(back.unsqueeze(0), ep_step.unsqueeze(-1))  # stay inside the episode
         back = torch.minimum(back, age.unsqueeze(-1))  # stay inside the buffer
         hrows = self._row(age.unsqueeze(-1) - back)
         henv = env.unsqueeze(-1).expand_as(hrows)
-        stateful = "o" in self.data
+        recorded_obs = "o" in self.data
+        stateful = "obs_state" in self.data
         keys = ("s", "a_prev", "xi", "f")
         if "object_s" in self.data:
             keys += ("object_s",)
         if "tactile" in self.data:
             keys += ("tactile",)
+        if "tactile_properties" in self.data:
+            keys += ("tactile_properties",)
         start = {k: self.data[k][row, env] for k in keys + (("obs_state",) if stateful else ())}
         hist_keys = ("s", "a_prev", "xi", "f")
-        hist_d = {k: self.data[k][hrows, henv] for k in hist_keys + (("o",) if stateful else ())}
+        hist_d = {k: self.data[k][hrows, henv] for k in hist_keys + (("o",) if recorded_obs else ())}
         if "object_s" in self.data:
             hist_d["object_s"] = self.data["object_s"][hrows, henv]
         if "tactile" in self.data:
             hist_d["tactile"] = self.data["tactile"][hrows, henv]
+        if "tactile_properties" in self.data:
+            hist_d["tactile_valid"] = offsets[None, :] <= torch.minimum(ep_step, age)[:, None]
         return start, hist_d

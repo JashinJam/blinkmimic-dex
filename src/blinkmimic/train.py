@@ -184,6 +184,8 @@ parser.add_argument("--pi_object_error", action="store_true",
                     help="give the Actor FlashDex-style current object tracking error and velocity as a history")
 parser.add_argument("--tactile_gru", action="store_true",
                     help="encode a short six-channel simulation tactile history and train it with a privileged object-state auxiliary target")
+parser.add_argument("--blind_actor", action="store_true", help="Phase 3 causal Actor without object-reference or object-state channels")
+parser.add_argument("--tacdfm", action="store_true", help="enable Phase 3 physical touch, streaming context and real-buffer reconstruction")
 parser.add_argument("--tactile_hidden", type=int, default=128)
 parser.add_argument("--tactile_z_dim", type=int, default=32)
 parser.add_argument("--tactile_aux_weight", type=float, default=1.0)
@@ -278,6 +280,15 @@ if args.pi_object_error and (not args.dynamic_object or not args.wm_object_state
 if args.pi_object_error and (args.cuda_graph or args.collect_graph or args.reset_masked or args.eprobe_share or args.eprobe_graph or args.eprobe_async):
     raise ValueError("--pi_object_error currently uses eager collection, resets, and evaluation")
 PI_OBJECT = args.pi_object_state or args.pi_object_error
+if args.blind_actor:
+    if PI_OBJECT or args.tactile_gru or args.pi_ref_skip or not args.human_command_dir:
+        parser.error("--blind_actor requires causal human commands and excludes privileged or legacy Actor inputs")
+if args.tacdfm:
+    if not (args.blind_actor and args.wm_object_state and args.dynamic_object and args.wrist_residual and args.robot == "sharpa"):
+        parser.error("--tacdfm requires the blind Sharpa Actor and a privileged rigid-object world model")
+    if (args.cuda_graph or args.collect_graph or args.reset_masked or args.wm_mirror or args.eprobe_share
+            or args.eprobe_graph or args.eprobe_async or args.ckpt_light or args.pi_opt != "adam"):
+        parser.error("--tacdfm requires eager collection, paired full checkpoints and Adam policy updates")
 if args.tactile_gru:
     if not args.dynamic_object or not args.wm_object_state:
         raise ValueError("--tactile_gru requires --dynamic_object --wm_object_state")
@@ -301,13 +312,14 @@ from blinkmimic.mdp import MDP, RewardCfg, flashdex_object_error_features, flash
 from blinkmimic.motion import CONTROL_DT, MotionLib
 import blinkmimic.networks as networks
 import blinkmimic.rotations as rotations
-from blinkmimic.networks import Critic, Policy, WorldModel, check_pruned, policy_kwargs
+from blinkmimic.networks import Critic, Policy, TacReconstruction, WorldModel, check_pruned, policy_kwargs
 from blinkmimic.mirror import Mirror
 from blinkmimic.objective import actor_objective
 from blinkmimic.object_sdf import HAND_OBJECT_DIM, ObjectSDF
 from blinkmimic.mdp import flatten_state
 from blinkmimic.robot import get_robot
 from blinkmimic.sensing import ObsPipeline
+from blinkmimic.tacdfm import PAD_DIM, contacted_history, reconstruction_target, tactile_loss
 from blinkmimic.training_context import (
     StageTimings, finger_pd_target, imagined_action, normalized_model_error, object_error_floor, open_training_log, rollout_horizon,
     scene_context_table,
@@ -379,13 +391,16 @@ reward_cfg = RewardCfg(profile=args.reward_profile, w_object_rel=args.object_rel
 mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), layout.dim, robot.sensing,
           cfg=reward_cfg, include_root_position_error=robot.include_root_position_error,
           task_object_fail_m=args.task_object_fail_m, wrist_residual=args.wrist_residual,
-          wrist_translation_limit=args.wrist_translation_limit, wrist_rotation_limit=args.wrist_rotation_limit)
+          wrist_translation_limit=args.wrist_translation_limit, wrist_rotation_limit=args.wrist_rotation_limit,
+          proprio_only=args.blind_actor)
 pipe = ObsPipeline(robot, mdp, layout, dev, PHYSICS_DT)
+if args.blind_actor and pipe.stateful:
+    parser.error("Phase 3 proprioception bypass requires the Sharpa observation path")
 K, Hh = args.goal_frames, args.hist
 CRITIC_K = 1 if robot.kinematic_root else K
 GOAL_DIM = motion.goal_dim(K)
 OBJECT_STATE_DIM = 13 if args.wm_object_state else 0
-TACTILE_OBS_DIM = TACTILE_DIM if args.tactile_gru else 0
+TACTILE_OBS_DIM = PAD_DIM if args.tacdfm else TACTILE_DIM if args.tactile_gru else 0
 if OBJECT_STATE_DIM:
     mdp.critic_extra += OBJECT_STATE_DIM
 if hand_object_dim:
@@ -400,19 +415,26 @@ wm = WorldModel(J, layout.dim, use_prev_action=robot.has_action_delay or args.wr
                 structured=args.wm_structured, dt=CONTROL_DT, object_state_dim=OBJECT_STATE_DIM,
                 object_rotation_geometry=args.wm_object_rotation_geometry, action_dim=mdp.action_dim,
                 kinematic_wrist=args.wrist_residual, scene_ctx_dim=scene_ctx_dim,
-                dex_pd_target=args.wrist_residual, hand_object_dim=hand_object_dim).to(dev)  # fmt: skip
-pi = Policy(mdp.obs_dim, GOAL_DIM, mdp.action_dim, hist=Hh, enc_hidden=widths(args.enc_hidden), dec_hidden=widths(args.dec_hidden),
-            context_dim=args.tactile_z_dim if args.tactile_gru else 0,
-            context_input_dim=mdp.obs_dim + TACTILE_OBS_DIM if args.tactile_gru else 0,
-            context_hidden=args.tactile_hidden, context_z_dim=args.tactile_z_dim,
-            context_target_dim=OBJECT_STATE_DIM if OBJECT_STATE_DIM else 13,
-            object_state_dim=13 if PI_OBJECT else 0,
-            **policy_kwargs(vars(args), robot)).to(dev)
+                dex_pd_target=args.wrist_residual, hand_object_dim=hand_object_dim,
+                physical_tactile=args.tacdfm).to(dev)  # fmt: skip
+with torch.random.fork_rng(devices=[], enabled=args.blind_actor):
+    pi = Policy(mdp.obs_dim, GOAL_DIM, mdp.action_dim, hist=Hh, enc_hidden=widths(args.enc_hidden), dec_hidden=widths(args.dec_hidden),
+                context_dim=args.tactile_z_dim if TACTILE_OBS_DIM else 0,
+                context_input_dim=mdp.obs_dim + TACTILE_OBS_DIM if args.tactile_gru else 0,
+                context_hidden=args.tactile_hidden, context_z_dim=args.tactile_z_dim,
+                context_target_dim=OBJECT_STATE_DIM if OBJECT_STATE_DIM else 13,
+                object_state_dim=13 if PI_OBJECT else 0, physical_tactile=args.tacdfm,
+                **policy_kwargs(vars(args), robot)).to(dev)
 if args.wrist_residual and args.critic_warmup_iters:
     # Warmup establishes a zero-residual baseline under the configured collection noise.
     nn.init.zeros_(pi.dec[-1].weight)
 critic = Critic(CRITIC_IN, hidden=widths(args.critic_hidden)).to(dev)
 critic_target = copy.deepcopy(critic).requires_grad_(False)
+with torch.random.fork_rng(devices=[], enabled=args.tacdfm):
+    reconstruction = TacReconstruction(mdp.obs_dim * Hh, args.tactile_z_dim).to(dev) if args.tacdfm else None
+policy_params = list(pi.parameters())
+if reconstruction is not None:
+    policy_params.extend(reconstruction.parameters())
 GRAPH = args.cuda_graph
 if GRAPH:
     assert args.no_sync and args.fused_adam, "--cuda_graph needs --no_sync --fused_adam"
@@ -432,10 +454,13 @@ else:
 if args.pi_opt == "muon":
     opt_pi = MuonAdam(pi, [pi.enc, pi.dec], lr=args.lr, betas=(args.pi_beta1, 0.95), fused=args.fused_adam, capturable=GRAPH)
 else:
-    opt_pi = torch.optim.Adam(pi.parameters(), betas=(args.pi_beta1, 0.95), **adam_kw())
+    opt_pi = torch.optim.Adam(policy_params, betas=(args.pi_beta1, 0.95), **adam_kw())
 NONFINITE = torch.zeros((), dtype=torch.long, device=dev)  # --no_sync: skipped non-finite policy updates
 pi_avg = torch.optim.swa_utils.AveragedModel(pi, multi_avg_fn=torch.optim.swa_utils.get_ema_multi_avg_fn(args.pi_ema),
                                              use_buffers=True) if args.pi_ema > 0 else None  # fmt: skip
+rec_avg = (torch.optim.swa_utils.AveragedModel(reconstruction,
+           multi_avg_fn=torch.optim.swa_utils.get_ema_multi_avg_fn(args.pi_ema))
+           if reconstruction is not None and pi_avg is not None else None)
 opt_v = torch.optim.Adam(critic.parameters(), **adam_kw())
 
 start_it, wall_offset, sim_steps = 0, 0.0, 0
@@ -459,6 +484,8 @@ if args.resume:
     # live policy comes from "pi_live" and the average from "pi_avg"
     ck = torch.load(args.resume, map_location=dev, weights_only=False)
     assert "opt_pi" in ck, f"--resume {args.resume}: no optimizer state (use last.pt)"
+    if (args.blind_actor, args.tacdfm) != (ck["args"].get("blind_actor", False), ck["args"].get("tacdfm", False)):
+        raise ValueError("--resume requires the same Phase 3 Actor architecture")
     if robot.kinematic_root and ck["args"].get("reference_layout") != args.reference_layout:
         raise ValueError("--resume requires the causal 3D wrist reference layout")
     if ck.get("args", {}).get("wm_object_rotation_geometry", False) != args.wm_object_rotation_geometry:
@@ -477,6 +504,10 @@ if args.resume:
     check_pruned(ck.get("args", {}), what=args.resume)
     wm.load_state_dict(ck["wm"]), pi.load_state_dict(ck.get("pi_live", ck["pi"])), critic.load_state_dict(ck["critic"])
     critic_target.load_state_dict(ck.get("critic_target", ck["critic"]))
+    if reconstruction is not None:
+        reconstruction.load_state_dict(ck["rec_live"])
+        if rec_avg is not None:
+            rec_avg.load_state_dict(ck["rec_avg"])
     load_opt_states(ck)
     start_it, wall_offset, sim_steps = ck["iteration"], ck["wall_time"], ck["sim_steps"]
     if pi_avg is not None:
@@ -511,6 +542,10 @@ def _hand_object(S, O, f):
     return None if sdf is None else sdf.hand_features(kin, S, O, frame_object_ids[f])
 
 
+def _predict_tactile(S, O, f):
+    return wm.predict_tactile(S, O, _hand_object(S, O, f))
+
+
 def _pd_target(a, f):
     return finger_pd_target(motion.command_joints(f), a) if args.wrist_residual else None
 
@@ -530,7 +565,7 @@ def _wm_rollout(s, a, a_prev, xi, f, object_s=None):
     S = unflatten_state(s[:, 0])
     preds = []
     O = object_s[:, 0] if OBJECT_STATE_DIM else None
-    object_preds = []
+    object_preds, tactile_preds = [], []
     for j in range(args.wm_window):
         fj = f[:, j]
         f1 = motion.next_frame(fj)
@@ -538,9 +573,12 @@ def _wm_rollout(s, a, a_prev, xi, f, object_s=None):
         S, O = step(S, O, a[:, j], a_prev[:, j], normalize_xi(xi[:, j]), fj, f1)
         if OBJECT_STATE_DIM:
             object_preds.append(O)
+        if args.tacdfm:
+            tactile_preds.append(predict_tactile_c(S, O, f1))
         preds.append(S)
     robot_preds = tuple(torch.stack([P[i] for P in preds], 1) for i in range(6))
-    return robot_preds, torch.stack(object_preds, 1) if OBJECT_STATE_DIM else None
+    return (robot_preds, torch.stack(object_preds, 1) if OBJECT_STATE_DIM else None,
+            torch.stack(tactile_preds, 1) if args.tacdfm else None)
 
 
 FEET = [robot.tracked_bodies.index(b) for b in ("left_ankle_roll_link", "right_ankle_roll_link")] if robot.name == "g1" else []
@@ -617,13 +655,17 @@ def _critic_loss(X, Y):
     return F.smooth_l1_loss(critic(X), Y, beta=1.0)
 
 
-def _wm_norm_data(S0, S1, a, a_prev, xi, f, O0=None, O1=None):
+def _wm_norm_data(S0, S1, a, a_prev, xi, f, O0=None, O1=None, *, include_touch_inputs=False):
     reference_root = S1[:4]
     if motion.human_commands is not None:
         reference_root, _ = wrist_step_target(motion, S0, f, motion.next_frame(f), a, a_prev, CONTROL_DT)
+    geometry = _hand_object(S0, O0, f)
     inputs = wm.inputs(S0, a, a_prev, normalize_xi(xi), O0, reference_root=reference_root, scene_ctx=_scene_context(f),
-                       pd_target=_pd_target(a, f), hand_object=_hand_object(S0, O0, f))
-    return inputs, wm.targets(S0, S1, O0, O1), wm.increments(S0, S1, O0, O1)
+                       pd_target=_pd_target(a, f), hand_object=geometry)
+    features = inputs, wm.targets(S0, S1, O0, O1), wm.increments(S0, S1, O0, O1)
+    if include_touch_inputs:
+        return (*features, wm.tactile_inputs(S0, O0, geometry))
+    return features
 
 
 def _critic_input(S, O, f, xi_n):
@@ -632,6 +674,7 @@ def _critic_input(S, O, f, xi_n):
 
 
 model_step_c = torch.compile(_model_step)
+predict_tactile_c = torch.compile(_predict_tactile) if args.tacdfm else None
 # Keep the eight-step rollout, while compiling its larger FK/SDF step only once.
 wm_rollout = _wm_rollout if hand_object_dim else torch.compile(_wm_rollout)
 wm_err = torch.compile(_wm_err)
@@ -678,15 +721,22 @@ def wm_update():
                               failure_starts=failure_starts, failure_frac=args.wm_failure_frac)
     if mirror is not None:
         w = _mirror_windows(w, int(args.wm_batch * args.wm_mirror))
-    S_hat, O_hat = wm_rollout(w["s"], w["a"], w["a_prev"], w["xi"], w["f"], w.get("object_s"))
+    S_hat, O_hat, touch_hat = wm_rollout(w["s"], w["a"], w["a_prev"], w["xi"], w["f"], w.get("object_s"))
     loss, e_last, obj_mm = wm_err(S_hat, O_hat, w["s1"], w.get("object_s1"), w["mask"])
+    if args.tacdfm:
+        touch_loss, touch_stats = tactile_loss(touch_hat, w["tactile1"], w["mask"])
+        loss = loss + args.wm_window * touch_loss
     opt_wm.zero_grad(set_to_none=True)
     loss.backward()
-    nn.utils.clip_grad_norm_(wm.parameters(), 1.0)
+    wm_grad = nn.utils.clip_grad_norm_(wm.parameters(), 1.0)
+    if args.tacdfm:
+        torch._assert_async(torch.isfinite(wm_grad), "nonfinite world-model or tactile gradient")
     opt_wm.step()
     m = w["mask"][:, -1]
     count = m.sum()
-    return loss.detach() / args.wm_window, (e_last.detach() * m).sum() / count.clamp(min=1), (obj_mm * m).sum(), count
+    metrics = (loss.detach() / args.wm_window, (e_last.detach() * m).sum() / count.clamp(min=1),
+               (obj_mm * m).sum(), count)
+    return (*metrics, touch_stats) if args.tacdfm else metrics
 
 
 def sample_valid_starts(B: int, horizon: int):
@@ -761,6 +811,8 @@ def policy_update(update_actor=True, horizon=None):
     xi_n = normalize_xi(xi)
     if pipe.stateful:  # the observations the policy actually saw, and the sensing state after the last one
         o_hist, st = h["o"], pipe.unpack(s["obs_state"])
+    elif args.blind_actor:
+        o_hist = h["o"]
     else:
         with torch.no_grad():
             o_hist = mdp.obs(unflatten_state(h["s"]), h["a_prev"], h["xi"], h["f"])
@@ -771,6 +823,14 @@ def policy_update(update_actor=True, horizon=None):
         context, aux_pred = pi.encode_context(torch.cat((o_hist, h["tactile"]), -1))
         aux_target = pi.tactile_encoder.target_normalized(s["object_s"])
         aux_loss = ((aux_pred - aux_target) ** 2).mean()
+    if args.tacdfm:
+        touch_history, valid = h["tactile"], h["tactile_valid"]
+        hidden, context = pi.tactile_encoder.warm_start(touch_history, valid)
+        if update_actor:
+            target = reconstruction_target(S, O, s["tactile_properties"])
+            contacted = contacted_history(touch_history, valid)
+            aux_loss = reconstruction.loss(context, pi.obs_norm(o_hist).flatten(-2), target, contacted)
+        wm.zero_grad(set_to_none=True)
     if PI_OBJECT:
         hist_S = unflatten_state(h["s"])
         object_hist = flashdex_object_error_features(hist_S, h["object_s"], h["f"], motion) if args.pi_object_error else flashdex_object_features(h["object_s"])
@@ -792,6 +852,10 @@ def policy_update(update_actor=True, horizon=None):
             S, O, a_prev, o_hist, f, g, object_hist, logits = imag_step(
                 S, O, o_hist, a_prev, f, xi, xi_n, g, context, object_hist
             )
+        if args.tacdfm:
+            with torch.no_grad():
+                touch_hat = predict_tactile_c(S, O, f)
+            hidden, context = pi.tactile_encoder.imagined_step(touch_hat, hidden)
         Ss.append(S), Os.append(O), As.append(a_prev), Fs.append(f)
         if args.wrist_residual and update_actor:
             logits_energy.append(logits.square().mean())
@@ -857,16 +921,16 @@ def policy_update(update_actor=True, horizon=None):
 def _update_actor(loss):
     opt_pi.zero_grad(set_to_none=True)
     loss.backward()
-    gn = nn.utils.clip_grad_norm_(pi.parameters(), 1.0)
+    gn = nn.utils.clip_grad_norm_(policy_params, 1.0)
     if args.pi_clip_value > 0:
-        nn.utils.clip_grad_value_(pi.parameters(), args.pi_clip_value)
+        nn.utils.clip_grad_value_(policy_params, args.pi_clip_value)
     if args.no_sync:
         # skip a non-finite update without a host read: zero the gradients on the GPU and gate the optimizer step (parameters
         # and all optimizer state unchanged; the plain Adam path without --fused_adam only zeroes the gradients, so its
         # momenta still move the parameters); counted in the log column nonfinite
         finite = torch.isfinite(gn)
         NONFINITE.add_((~finite).long())
-        for p in pi.parameters():
+        for p in policy_params:
             if p.grad is not None:
                 p.grad.copy_(torch.where(finite, p.grad, 0.0))
         if isinstance(opt_pi, torch.optim.Optimizer) and not opt_pi.defaults.get("fused"):
@@ -888,6 +952,8 @@ def _update_actor(loss):
             ema_update()
         else:
             pi_avg.update_parameters(pi)
+    if rec_avg is not None:
+        rec_avg.update_parameters(reconstruction)
     return gn
 
 
@@ -910,7 +976,8 @@ env = TrackingSim(sim_cfg, args.num_envs, robot, motion, mdp, dev, gamma=args.ga
                   action_mode=args.action_mode,
                   residual_scale=args.action_residual_scale,
                   residual_clip=args.action_residual_clip,
-                  residual_ema=args.action_residual_ema, context_mjcfs=context_mjcfs)
+                  residual_ema=args.action_residual_ema, context_mjcfs=context_mjcfs,
+                  physical_tactile=args.tacdfm)
 if args.action_mode == "dex_residual":
     print(f"action_mode=dex_residual | action_dim={mdp.action_dim} | scale={args.action_residual_scale} clip={args.action_residual_clip} rad "
           f"ema={args.action_residual_ema} | wrist envelope={args.wrist_translation_limit} m/{args.wrist_rotation_limit} rad | target = command + residual", flush=True)
@@ -918,11 +985,12 @@ if args.action_mode == "dex_residual":
 if INIT_BINS is not None:  # --resume: the checkpoint's reset-sampler statistics (episodes already running keep their start)
     env.bin_G.copy_(INIT_BINS["bin_G"]), env.bin_fail.copy_(INIT_BINS["bin_fail"]), env.bin_w_avg.copy_(INIT_BINS["bin_w_avg"])
 buffer = ReplayBuffer(args.buffer_steps, args.num_envs, dev, J, layout.dim,
-                      mdp.obs_dim if pipe.stateful else None, pipe.state_dim if pipe.stateful else None,
+                      mdp.obs_dim if pipe.stateful or args.blind_actor else None, pipe.state_dim if pipe.stateful else None,
                       OBJECT_STATE_DIM, TACTILE_OBS_DIM, action_dim=mdp.action_dim,
-                      track_failures=bool(args.wm_failure_frac))  # fmt: skip
+                      track_failures=bool(args.wm_failure_frac), tactile_properties=args.tacdfm)  # fmt: skip
 obs_hist = torch.zeros(args.num_envs, Hh, mdp.obs_dim, device=dev)
 tactile_hist = torch.zeros(args.num_envs, Hh, TACTILE_DIM, device=dev) if args.tactile_gru else None
+tactile_hidden_state = None
 object_hist = torch.zeros(args.num_envs, Hh, 13, device=dev) if PI_OBJECT else None
 
 
@@ -948,11 +1016,14 @@ def _collect_core():
     assert_frame_indices(out["f"], motion.num_frames, "replay write")
     buffer.add_device(out)
     S0, S1 = unflatten_state(out["s"]), unflatten_state(out["s1"])
-    wm_in, wm_out, wm_inc = (wm_norm_data_c if args.compile_more or hand_object_dim else _wm_norm_data)(
-        S0, S1, out["a"], out["a_prev"], out["xi"], out["f"], out.get("object_s"), out.get("object_s1"))
+    wm_in, wm_out, wm_inc, *touch_inputs = (wm_norm_data_c if args.compile_more or hand_object_dim else _wm_norm_data)(
+        S0, S1, out["a"], out["a_prev"], out["xi"], out["f"], out.get("object_s"), out.get("object_s1"),
+        include_touch_inputs=args.tacdfm)
     wm.in_norm.update(wm_in)
     wm.out_norm.update(wm_out)
     wm.inc_norm.update(wm_inc)
+    if args.tacdfm:
+        wm.tactile_input_norm.update(touch_inputs[0])
     oh.copy_(oh_new)
     # the simulator wrapper rebinds these per step: copy them back into the static tensors the graph reads
     CG["f"].copy_(env.f), CG["ep_step"].copy_(env.ep_step), CG["a_prev"].copy_(env.a_prev)
@@ -1012,7 +1083,7 @@ def collect_graphed_step():
 
 @torch.no_grad()
 def collect(n_steps: int, stats: dict):
-    global obs_hist, tactile_hist, object_hist, sim_steps
+    global obs_hist, tactile_hist, tactile_hidden_state, object_hist, sim_steps
     if args.collect_graph:
         for _ in range(n_steps):
             core = collect_graphed_step()
@@ -1033,7 +1104,7 @@ def collect(n_steps: int, stats: dict):
         return
     for _ in range(n_steps):
         o = env.observe()
-        touch = env.tactile_obs() if args.tactile_gru else None
+        touch = env.tactile_obs() if TACTILE_OBS_DIM else None
         fresh = env.ep_step == 0
         obs_hist = torch.where(fresh[:, None, None], o.unsqueeze(1).expand_as(obs_hist), torch.cat((obs_hist[:, 1:], o.unsqueeze(1)), 1))
         if args.tactile_gru:
@@ -1050,9 +1121,13 @@ def collect(n_steps: int, stats: dict):
         pi.obs_norm.update(o)
         pi.goal_norm.update(g)
         context = pi.encode_context(torch.cat((obs_hist, tactile_hist), -1))[0] if args.tactile_gru else None
+        if args.tacdfm:
+            tactile_hidden_state, context = pi.tactile_encoder.step(touch, tactile_hidden_state, fresh)
         a = pi(obs_hist, g, context=context, object_hist=object_hist)
         a = torch.clamp(a + exploration_std * torch.randn_like(a), -20, 20)
         out = env.step(a)
+        if args.blind_actor:
+            out["o"] = o
         frames = out["f"]
         assert_frame_indices(frames, motion.num_frames, "replay write")
         if args.reward_term_log:
@@ -1064,11 +1139,14 @@ def collect(n_steps: int, stats: dict):
             out["failure"] = out["done"] & out["term"] & (frames + 1 < clip_end)
         buffer.add(out)
         S0, S1 = unflatten_state(out["s"]), unflatten_state(out["s1"])
-        wm_in, wm_out, wm_inc = (wm_norm_data_c if args.compile_more or hand_object_dim else _wm_norm_data)(
-            S0, S1, out["a"], out["a_prev"], out["xi"], out["f"], out.get("object_s"), out.get("object_s1"))
+        wm_in, wm_out, wm_inc, *touch_inputs = (wm_norm_data_c if args.compile_more or hand_object_dim else _wm_norm_data)(
+            S0, S1, out["a"], out["a_prev"], out["xi"], out["f"], out.get("object_s"), out.get("object_s1"),
+            include_touch_inputs=args.tacdfm)
         wm.in_norm.update(wm_in)
         wm.out_norm.update(wm_out)
         wm.inc_norm.update(wm_inc)
+        if args.tacdfm:
+            wm.tactile_input_norm.update(touch_inputs[0])
         sim_steps += args.num_envs
         stats["r"].append(out["r"].mean() / 0.1)
         if "ep_len" in out:
@@ -1312,6 +1390,7 @@ if buffer.size:
 log_path = os.path.join(args.log_dir, "train_log.csv")
 header = ("iteration,wall_h,sim_steps,wm_loss,wm_err8,pi_loss,v_loss,imag_rew,pi_gradnorm,imag_survival,sim_rew,ep_len,ep_ret_norm,term_frac,task_object_fail_frac,it_per_s,lr"
           ",pi_lr,pi_mult,nonfinite" + (",tactile_aux_loss" if args.tactile_gru else "")
+          + (",L_rec,wm_tac_f1,wm_tac_force_N,wm_tac_precision,wm_tac_recall" if args.tacdfm else "")
           + (",finger_sat" if args.wrist_residual else "")
           + ("," + ",".join(REWARD_TERM_NAMES) if args.reward_term_log else "")
           + ",horizon,imag_gap" + (",wm_obj_mm" if OBJECT_STATE_DIM else "")
@@ -1340,7 +1419,7 @@ t_log = time.time()
 stage_timings = StageTimings(dev)
 step_acc = 0.0
 agg = {"wm": [], "wm8": [], "obj_mm_sum": [], "obj_mm_count": [],
-       "pi": [], "v": [], "ir": [], "gn": [], "surv": [], "aux": [], "sat": []}
+       "pi": [], "v": [], "ir": [], "gn": [], "surv": [], "aux": [], "sat": [], "touch_stats": []}
 policy_start = args.wm_only_iters + args.critic_warmup_iters
 ckpt_first = args.ckpt_first if args.ckpt_first is not None else args.ckpt_every
 DECAY_AT = [None]  # --lr_decay_ret: iteration of the trigger
@@ -1385,7 +1464,9 @@ for it in range(start_it, args.iterations):
     if args.wm_failure_frac:
         failure_starts = buffer.failure_window_starts(args.wm_window, args.wm_failure_horizon)
     for _ in range(args.wm_batches):
-        l, e8, obj_mm_sum, obj_mm_count = wm_update_g()
+        l, e8, obj_mm_sum, obj_mm_count, *touch = wm_update_g()
+        if args.tacdfm:
+            agg["touch_stats"].append(touch[0])
         if OBJECT_STATE_DIM:
             agg["obj_mm_sum"].append(obj_mm_sum)
             agg["obj_mm_count"].append(obj_mm_count)
@@ -1403,7 +1484,9 @@ for it in range(start_it, args.iterations):
         pl, vl, ir, gn, surv, aux, sat = result
         if update_actor and GRAPH and pi_avg is not None and int(pi_avg.n_averaged) == n_avg0:
             pi_avg.n_averaged += 1  # ema_update (and a graph replay) does not advance the host-side counter
-        agg["pi"].append(pl), agg["v"].append(vl), agg["ir"].append(ir), agg["gn"].append(gn), agg["surv"].append(surv), agg["aux"].append(aux)
+        agg["pi"].append(pl), agg["v"].append(vl), agg["ir"].append(ir), agg["gn"].append(gn), agg["surv"].append(surv)
+        if not args.tacdfm or update_actor:
+            agg["aux"].append(aux)
         agg["sat"].append(sat)
     stage_timings.add(collect_start, wm_start, pi_start, stage_timings.mark())
     if (iteration % args.log_every == 0 or next_horizon != horizon or
@@ -1421,6 +1504,13 @@ for it in range(start_it, args.iterations):
         extra = [lr * pi_mult, float(pi_mult), int(NONFINITE)] if LOG_EXTRA else []
         if args.tactile_gru:
             extra.append(mean(agg["aux"]))
+        if args.tacdfm:
+            tp, fp, fn, force_sum, support = torch.stack(agg["touch_stats"]).sum(0)
+            tac_f1 = float(2 * tp / (2 * tp + fp + fn).clamp_min(1))
+            tac_force = float(force_sum / support.clamp_min(1))
+            tac_precision = float(tp / (tp + fp).clamp_min(1))
+            tac_recall = float(tp / (tp + fn).clamp_min(1))
+            extra.extend((mean(agg["aux"]) if agg["aux"] else "", tac_f1, tac_force, tac_precision, tac_recall))
         if "finger_sat" in log_header:
             extra.append(mean(agg["sat"]))
         if args.reward_term_log:
@@ -1447,6 +1537,8 @@ for it in range(start_it, args.iterations):
             print(f"--lr_decay_ret: {why} at it {it + 1}: policy LR x{args.pi_lr_mult} -> x1 over {args.lr_decay_len} its", flush=True)
         log_f.flush()
         aux_text = f" aux {mean(agg['aux']):.4f}" if args.tactile_gru else ""
+        if args.tacdfm:
+            aux_text = f" L_rec {mean(agg['aux']):.4f} wm_tac_f1 {tac_f1:.3f} wm_tac_force_N {tac_force:.3f}"
         gap_text = f"{imag_gap:+.3f}" if agg["ir"] else "n/a"
         print(f"it {it + 1} | H={horizon} | {wall_h:.3f} h | wm {row[3]:.4f} e8 {row[4]:.4f}{obj_mm_text} | pi {row[5]:.3f} v {row[6]:.4f} imag_r {row[7]:.3f} surv {row[9]:.3f}{aux_text} "
               f"| sim_r {row[10]:.3f} imag_gap {gap_text} ep_len {row[11]:.1f} ep_ret {row[12]:.3f} term {term_frac:.2f} task_fail {task_fail_frac:.2f} | {ips:.2f} it/s | {timing_text}", flush=True)  # fmt: skip
@@ -1479,10 +1571,16 @@ for it in range(start_it, args.iterations):
                       "focus_q": env.focus_q.cpu() if env.focus_q is not None else None,
                       "focus_share": float(env.focus_share_t) if env.focus_static else env.focus_share,
                       "env_bins": {"bin_G": env.bin_G.cpu(), "bin_fail": env.bin_fail.cpu(), "bin_w_avg": env.bin_w_avg.cpu()}}  # fmt: skip
+        if reconstruction is not None:
+            ck.update(rec_live=reconstruction.state_dict(),
+                      rec=(rec_avg.module if rec_avg is not None else reconstruction).state_dict(),
+                      rec_avg=rec_avg.state_dict() if rec_avg is not None else None)
         last = os.path.join(args.log_dir, "last.pt")
         torch.save(ck, last + ".tmp")
         os.replace(last + ".tmp", last)
         small = {k: ck[k] for k in ("pi", "pi_live", "wm", "iteration", "wall_time", "sim_steps", "args", "saved_at")}
+        if reconstruction is not None:
+            small.update(rec=ck["rec"], rec_live=ck["rec_live"])
         path = os.path.join(args.log_dir, f"ckpt_{it + 1:06d}.pt")
         torch.save(small, path + ".tmp")
         os.replace(path + ".tmp", path)

@@ -31,6 +31,7 @@ from .motion import CONTROL_DT, OBJECT_POSE_GOAL_DIM, HumanCommandAnchor, Motion
 from .robot import RobotSpec
 from .rotations import mat_to_quat, mm3, mv3, quat_slerp, quat_to_mat, so3_exp, so3_log
 from .sensing import ObsPipeline
+from .tactile import SharpaPadSensor
 
 
 # A python scalar written through a tensor index (x[ids] = 0.0) is copied host-to-device from pageable memory, which
@@ -214,7 +215,7 @@ class TrackingSim:
                  object_ref_velocity: bool = False, action_mode: str = "legacy",
                  residual_scale: float = 0.5, residual_clip: float = 0.6, residual_ema: float = 0.5,
                  context_mjcfs: dict[str, str] | None = None, human_command_anchor: bool = False,
-                 eval_init_human_command: bool = False):  # fmt: skip
+                 eval_init_human_command: bool = False, physical_tactile: bool = False):  # fmt: skip
         """``randomize`` (default: not eval_mode) switches domain randomization, observation noise and
         delay, and pushes; ``eval_mode`` switches evaluation bookkeeping (no auto-reset, episode starts
         exactly on the reference)."""
@@ -327,6 +328,16 @@ class TrackingSim:
                 raise ValueError(f"motion clips refer to unresolved object ids: {missing_ids}")
         assert list(self.robot.joint_names) == list(robot.joint_names), self.robot.joint_names
         self.N = num_envs
+        self.pad_sensor = None
+        if physical_tactile:
+            if robot.name != "sharpa" or not self.dynamic_object or not self.objects:
+                raise ValueError("physical tactile observations require Sharpa and a dynamic object")
+            self.pad_sensor = SharpaPadSensor(self.sim, num_envs, len(self.objects), object_mjcfs is not None, device)
+            model = self.sim.mj_model
+            joints_by_qadr = {adr: j for j, adr in enumerate(model.jnt_qposadr)}
+            ids = [model.jnt_bodyid[joints_by_qadr[int(obj.indexing.free_joint_q_adr[0])]] for obj in self.objects]
+            self._property_body_ids = torch.tensor(ids, dtype=torch.long, device=device)
+            self._tactile_worlds = torch.arange(num_envs, device=device)
         self.J = robot.num_joints
         self.spec = robot
         self.motion, self.mdp, self.gamma = motion, mdp, gamma
@@ -586,6 +597,21 @@ class TrackingSim:
         return pos_error, rot_error
 
     def tactile_obs(self) -> torch.Tensor:
+        if self.pad_sensor is not None:
+            return self.pad_sensor.sample(self.active_object_index)[0]
+        return self._binary_tactile_obs()
+
+    def tactile_object_properties(self) -> torch.Tensor:
+        """Physical supervision only: log mass and principal inertia in SI units."""
+        bodies = self._property_body_ids[self.active_object_index]
+        mass, inertia = self.sim.model.body_mass, self.sim.model.body_inertia
+        mass = mass.reshape(-1, self.sim.mj_model.nbody)
+        inertia = inertia.reshape(-1, self.sim.mj_model.nbody, 3)
+        m = mass[self._tactile_worlds % mass.shape[0], bodies]
+        I = inertia[self._tactile_worlds % inertia.shape[0], bodies]
+        return torch.cat((m[:, None], I), -1).log()
+
+    def _binary_tactile_obs(self) -> torch.Tensor:
         """Return binary object-contact channels for the current simulator state.
 
         Contact geometry is read only for the simulation-side tactile experiment.  Object pose,
@@ -687,6 +713,8 @@ class TrackingSim:
         # mjlab's reset clears solver warm-start data and actuator targets, so it runs before the writes
         self.sim.reset(env_ids)
         self.scene.reset(env_ids)
+        if self.pad_sensor is not None:
+            self.pad_sensor.reset(env_ids)
         pose = torch.cat((p + self.scene.env_origins[env_ids], mat_to_quat(R)), -1)
         self.robot.write_root_link_pose_to_sim(pose, env_ids=env_ids)
         self.robot.write_root_link_velocity_to_sim(torch.cat((v, w), -1), env_ids=env_ids)
@@ -904,6 +932,7 @@ class TrackingSim:
         S = self.state()
         object_s = self.object_state() if self.dynamic_object else None
         tactile = self.tactile_obs() if self.dynamic_object else None
+        properties = self.tactile_object_properties() if self.pad_sensor is not None and not self.eval_mode else None
         xi = self.xi.clone()
         a_prev = self.a_prev.clone()
         ep_step = self.ep_step.clone()
@@ -978,6 +1007,8 @@ class TrackingSim:
             self.sim.forward()
         S1 = self.state()
         object_s1 = self.object_state() if self.dynamic_object else None
+        if self.pad_sensor is not None:
+            self.pad_sensor.advanced()
         tactile1 = self.tactile_obs() if self.dynamic_object else None
         if self.objects and self.objects[0].is_mocap:
             self._write_object_pose(f1, torch.arange(self.N, device=self.device))
@@ -1001,13 +1032,18 @@ class TrackingSim:
             out["object_s1"] = object_s1
             out["tactile"] = tactile
             out["tactile1"] = tactile1
+        if properties is not None:
+            out["tactile_properties"] = properties
+        if self.pad_sensor is not None and self.eval_mode:
+            # Preserve the evaluation metric on all collisions, including unpadded proximal bodies.
+            out["contact_any"] = self._binary_tactile_obs().bool().any(-1)
         if self.pipe.stateful:
             out["o"], out["obs_state"] = o, self.pipe.pack(o_state)
         if self.push_enabled:
             out["cut"] = done | self._push(done)
         if self.allow_nonfinite_reset:
             finite = torch.isfinite(out["r"]) & torch.isfinite(out["s"]).all(-1) & torch.isfinite(out["s1"]).all(-1)
-            for key in ("object_s", "object_s1", "tactile", "tactile1"):
+            for key in ("object_s", "object_s1", "tactile", "tactile1", "tactile_properties"):
                 if key in out:
                     finite &= torch.isfinite(out[key]).all(-1)
             bad = ~finite
@@ -1077,7 +1113,7 @@ class TrackingSim:
                 term[bad_ids] = True
                 out["r"][bad_ids] = 0.0
                 out["s1"][bad_ids] = out["s"][bad_ids]
-                for key in ("s", "s1", "a", "a_prev", "xi", "object_s", "object_s1", "tactile", "tactile1"):
+                for key in ("s", "s1", "a", "a_prev", "xi", "object_s", "object_s1", "tactile", "tactile1", "tactile_properties"):
                     if key in out:
                         values = out[key][bad_ids]
                         out[key][bad_ids] = torch.where(torch.isfinite(values), values, torch.zeros_like(values))
