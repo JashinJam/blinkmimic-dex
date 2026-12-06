@@ -25,7 +25,7 @@ from mjlab.terrains import TerrainEntityCfg
 from mjlab.utils.spec_config import CollisionCfg
 
 from .actions import WRIST_DIM, dex_raw_residual, filtered_dex_action, wrist_step_target
-from .dr import DomainRandomizer, XiLayout
+from .dr import DomainRandomizer, ObjectCommandDR, ObjectCommandPerturbation, XiLayout
 from .mdp import MAX_STEP_REWARD, MDP, flatten_state
 from .motion import CONTROL_DT, OBJECT_POSE_GOAL_DIM, HumanCommandAnchor, MotionLib
 from .robot import RobotSpec
@@ -69,13 +69,16 @@ PHYSICS_DT = CONTROL_DT / DECIMATION
 TACTILE_DIM = 6  # palm, thumb, index, middle, ring, pinky contact channels
 
 
-def _object_cfg(path: str, dynamic: bool) -> EntityCfg:
+def _object_cfg(path: str, dynamic: bool, friction_priority: bool) -> EntityCfg:
     def load_spec():
         spec = mujoco.MjSpec.from_file(path)
         if dynamic:
             for geom in spec.geoms:
                 if geom.contype or geom.conaffinity:
                     geom.condim = 4
+                    if friction_priority:
+                        # MuJoCo otherwise takes the maximum of the two collision frictions.
+                        geom.priority = max(1, geom.priority)
         return spec
 
     return EntityCfg(
@@ -128,7 +131,8 @@ def resolve_context_mjcfs(manifest: str | None, clip_names: list[str]) -> dict[s
 
 
 def make_scene_cfg(robot: RobotSpec, num_envs: int, object_mjcf: str | None = None,
-                   dynamic_object: bool = False, object_mjcfs: dict[str, str] | None = None) -> SceneCfg:
+                   dynamic_object: bool = False, object_mjcfs: dict[str, str] | None = None,
+                   friction_priority: bool = False) -> SceneCfg:
     if object_mjcf is not None and object_mjcfs is not None:
         raise ValueError("pass either object_mjcf or object_mjcfs, not both")
     if dynamic_object and object_mjcf is None and object_mjcfs is None:
@@ -149,10 +153,10 @@ def make_scene_cfg(robot: RobotSpec, num_envs: int, object_mjcf: str | None = No
         ),)
     entities = {"robot": robot_cfg}
     if object_mjcf is not None:
-        entities["object"] = _object_cfg(object_mjcf, dynamic_object)
+        entities["object"] = _object_cfg(object_mjcf, dynamic_object, friction_priority)
     if object_mjcfs is not None:
         for i, path in enumerate(object_mjcfs.values()):
-            entities[f"object_{i}"] = _object_cfg(path, dynamic_object)
+            entities[f"object_{i}"] = _object_cfg(path, dynamic_object, friction_priority)
     return SceneCfg(
         num_envs=num_envs,
         env_spacing=0.0,
@@ -215,7 +219,9 @@ class TrackingSim:
                  object_ref_velocity: bool = False, action_mode: str = "legacy",
                  residual_scale: float = 0.5, residual_clip: float = 0.6, residual_ema: float = 0.5,
                  context_mjcfs: dict[str, str] | None = None, human_command_anchor: bool = False,
-                 eval_init_human_command: bool = False, physical_tactile: bool = False):  # fmt: skip
+                 eval_init_human_command: bool = False, physical_tactile: bool = False,
+                 tactile_v2: bool = False, dual_dr: bool = False, dr_seed: int = 0,
+                 perturbation: ObjectCommandPerturbation = ObjectCommandPerturbation()):  # fmt: skip
         """``randomize`` (default: not eval_mode) switches domain randomization, observation noise and
         delay, and pushes; ``eval_mode`` switches evaluation bookkeeping (no auto-reset, episode starts
         exactly on the reference)."""
@@ -229,7 +235,12 @@ class TrackingSim:
         ):
             raise ValueError("human-command initialization requires unanchored deterministic command evaluation")
         self.eval_init_human_command = eval_init_human_command
-        scene_cfg = make_scene_cfg(robot, num_envs, object_mjcf, dynamic_object, object_mjcfs)
+        if dual_dr and (not mdp.proprio_only or not dynamic_object or human_command_anchor or motion.human_commands is None):
+            raise ValueError("object and command DR requires the unanchored object-blind causal Actor")
+        if perturbation != ObjectCommandPerturbation() and (not eval_mode or not dual_dr):
+            raise ValueError("fixed perturbations require a Phase 3.5 evaluation")
+        friction_priority = dual_dr and (not eval_mode or perturbation.friction != 1.)
+        scene_cfg = make_scene_cfg(robot, num_envs, object_mjcf, dynamic_object, object_mjcfs, friction_priority)
         context_mjcfs = context_mjcfs or {}
         fixture_paths = tuple(dict.fromkeys(context_mjcfs.values()))
         self._context_body_ids = None
@@ -332,7 +343,9 @@ class TrackingSim:
         if physical_tactile:
             if robot.name != "sharpa" or not self.dynamic_object or not self.objects:
                 raise ValueError("physical tactile observations require Sharpa and a dynamic object")
-            self.pad_sensor = SharpaPadSensor(self.sim, num_envs, len(self.objects), object_mjcfs is not None, device)
+            self.pad_sensor = SharpaPadSensor(self.sim, num_envs, len(self.objects), object_mjcfs is not None, device,
+                                              saturate=tactile_v2)
+        if physical_tactile or dual_dr:
             model = self.sim.mj_model
             joints_by_qadr = {adr: j for j, adr in enumerate(model.jnt_qposadr)}
             ids = [model.jnt_bodyid[joints_by_qadr[int(obj.indexing.free_joint_q_adr[0])]] for obj in self.objects]
@@ -385,11 +398,12 @@ class TrackingSim:
         self._dbg_action = False
 
         # ---- sim context xi (layout in blinkmimic.dr; paper setup: friction, joint offsets, com offset) ----
-        self.layout = XiLayout(robot, dev)
+        self.layout = XiLayout(robot, dev, object_dr=dual_dr)
         assert self.layout.dim == mdp.xi_dim, (self.layout.dim, mdp.xi_dim)
         self.xi = torch.zeros(self.N, self.layout.dim, device=dev)
         self.randomizer = DomainRandomizer(robot, self.layout, self, eval_mode=not self.randomize)
         self.randomizer.startup(self.xi)
+        self.object_command_dr = ObjectCommandDR(self, perturbation, dr_seed) if dual_dr else None
 
         # ---- sensing (stateful signal chain only if the robot defines one) ----
         self.pipe = ObsPipeline(robot, mdp, self.layout, dev, PHYSICS_DT)
@@ -722,6 +736,8 @@ class TrackingSim:
         self.robot.write_joint_velocity_to_sim(qd, env_ids=env_ids)
         self.robot.set_joint_position_target(q, env_ids=env_ids)
         self._write_object_pose(frames, env_ids)
+        if self.object_command_dr is not None:
+            self.object_command_dr.reset(env_ids, m.clip_id[frames])
         self._write_context_pose(frames, env_ids)
         self.f[env_ids] = frames
         self.ep_step.index_fill_(0, env_ids, 0)  # index_fill_: no host sync (see _dev_scalar)
@@ -849,7 +865,9 @@ class TrackingSim:
         return self.motion.goal_dim(K) + object_dim
 
     def command_goal(self, K: int) -> torch.Tensor:
-        hand_goal = self.motion.goal(self.f, K, self.human_anchor)
+        bias = self.command_bias
+        hand_goal = self.motion.goal(self.f, K, self.human_anchor, bias=bias,
+                                     wrist_position=self.state()[0] if bias is not None else None)
         if self.motion.object_pose_goal_offsets is None:
             return hand_goal
         if not self.dynamic_object or not self.objects:
@@ -864,6 +882,10 @@ class TrackingSim:
             quat_to_mat(object_q[:, 3:7]),
         )
         return torch.cat((hand_goal, object_goal), dim=-1)
+
+    @property
+    def command_bias(self):
+        return self.object_command_dr.bias if self.object_command_dr is not None else None
 
     def _imu_site(self) -> tuple[torch.Tensor, torch.Tensor]:
         d = self.sim.data.sensordata
@@ -934,6 +956,7 @@ class TrackingSim:
         tactile = self.tactile_obs() if self.dynamic_object else None
         properties = self.tactile_object_properties() if self.pad_sensor is not None and not self.eval_mode else None
         xi = self.xi.clone()
+        bias = self.command_bias
         a_prev = self.a_prev.clone()
         ep_step = self.ep_step.clone()
         legacy_wrist = None
@@ -941,7 +964,7 @@ class TrackingSim:
             act = filtered_dex_action(a, a_prev, self.residual_scale, self.residual_clip, self.residual_ema,
                                       self.mdp.wrist_translation_limit, self.mdp.wrist_rotation_limit)
             (target_p, target_R, wrist_v, wrist_w), legacy_wrist = wrist_step_target(
-                self.motion, S, f, f1, act, a_prev, CONTROL_DT, self.human_anchor)
+                self.motion, S, f, f1, act, a_prev, CONTROL_DT, self.human_anchor, bias=bias)
             start_p, start_quat = S[0], mat_to_quat(S[1])
             target_quat = mat_to_quat(target_R)
             start_wrist = (start_p, start_quat, wrist_v, wrist_w)
@@ -965,7 +988,7 @@ class TrackingSim:
             else:
                 act = dex_raw_residual(fingers, self.residual_scale, self.residual_clip)
                 residual = self.residual_ema * act + (1.0 - self.residual_ema) * self.residual_prev
-            q_ref = self.motion.command_joints(f, self.human_anchor)
+            q_ref = self.motion.command_joints(f, self.human_anchor, bias=bias)
             target = q_ref + residual
             if os.environ.get("BLINKMIMIC_DEBUG_ACTION") == "1" and not self._dbg_action:
                 self._dbg_action = True
@@ -1034,6 +1057,8 @@ class TrackingSim:
             out["tactile1"] = tactile1
         if properties is not None:
             out["tactile_properties"] = properties
+        if bias is not None:
+            out["command_bias"] = bias.clone()
         if self.pad_sensor is not None and self.eval_mode:
             # Preserve the evaluation metric on all collisions, including unpadded proximal bodies.
             out["contact_any"] = self._binary_tactile_obs().bool().any(-1)

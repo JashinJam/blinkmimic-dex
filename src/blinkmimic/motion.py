@@ -258,18 +258,19 @@ class MotionLib:
         values = [torch.cat(field).to(self.device) for field in zip(*clips)]
         self.human_commands = HumanCommands(*values, digests)
 
-    def command_root(self, f: torch.Tensor, anchor: HumanCommandAnchor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+    def command_root(self, f: torch.Tensor, anchor: HumanCommandAnchor | None = None, *, bias=None) -> tuple[torch.Tensor, torch.Tensor]:
         commands = self.human_commands
         if commands is None:
             return self.root_p[f], self.root_R[f]
         if anchor is not None:
             return commands.p[f] + anchor.wrist_shift, mm3(commands.R[f], anchor.wrist_rotation)
-        return commands.p[f], commands.R[f]
+        return (commands.p[f] if bias is None else commands.p[f] + bias[..., :3]), commands.R[f]
 
-    def command_joints(self, f: torch.Tensor, anchor: HumanCommandAnchor | None = None) -> torch.Tensor:
+    def command_joints(self, f: torch.Tensor, anchor: HumanCommandAnchor | None = None, *, bias=None) -> torch.Tensor:
         if anchor is not None:
             return torch.clamp(self.human_commands.q[f] + anchor.joint_shift, self.q_lo, self.q_hi)
-        return (self.q if self.human_commands is None else self.human_commands.q)[f]
+        q = (self.q if self.human_commands is None else self.human_commands.q)[f]
+        return q if bias is None else (q + bias[..., 3:]).clamp(self.q_lo, self.q_hi)
 
     def set_ref_contact(self, feet: list[int], margin: float = 0.015, vmax: float = 0.5, q: float = 0.05) -> None:
         """Speed-branch reference foot contact (num_frames, len(feet)): height below the clip's own floor (the
@@ -297,7 +298,7 @@ class MotionLib:
         return torch.minimum(fut, end.unsqueeze(-1))
 
     def goal(self, f: torch.Tensor, K: int, anchor: HumanCommandAnchor | None = None, *,
-             teacher: bool = False) -> torch.Tensor:
+             teacher: bool = False, bias=None, wrist_position=None) -> torch.Tensor:
         """Goal features from the reference.
 
         The released recipe uses K future frames and central differences. Causal mode uses the
@@ -349,6 +350,16 @@ class MotionLib:
             elapsed = (frames > start.unsqueeze(-1)).unsqueeze(-1)
             v_hist = mv3(rotation.transpose(-1, -2), v_hist) * elapsed
             w_hist = mv3(rotation.transpose(-1, -2), w_hist) * elapsed
+        if bias is not None and not teacher:
+            if commands is None or anchor is not None or wrist_position is None:
+                raise ValueError("episode command bias requires unanchored commands and the current measured wrist")
+            # Relative to the actual wrist, so a constant translation is observable in the
+            # commanded target without passing a clean command or the perturbation separately.
+            p = wrist_position
+            p_hist = p_hist + bias[:, None, :3]
+            q_hist = self.command_joints(frames, bias=bias[:, None])
+            previous = torch.maximum(frames - 1, self.clip_start[self.clip_id[f]][:, None])
+            qd_hist = (q_hist - self.command_joints(previous, bias=bias[:, None])) / CONTROL_DT
         full_wrist = self.kinematic_root and not self.legacy_goal
         basis = R if full_wrist else yaw_mat(R)
         basis_t = basis.transpose(-1, -2).unsqueeze(1)

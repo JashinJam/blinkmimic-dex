@@ -186,6 +186,8 @@ parser.add_argument("--tactile_gru", action="store_true",
                     help="encode a short six-channel simulation tactile history and train it with a privileged object-state auxiliary target")
 parser.add_argument("--blind_actor", action="store_true", help="Phase 3 causal Actor without object-reference or object-state channels")
 parser.add_argument("--tacdfm", action="store_true", help="enable Phase 3 physical touch, streaming context and real-buffer reconstruction")
+parser.add_argument("--tacdfm_v2", action="store_true", help="use the 10-frame tactile encoder and expanded force head")
+parser.add_argument("--dual_dr", action="store_true", help="randomize per-world object dynamics and the causal command")
 parser.add_argument("--tactile_hidden", type=int, default=128)
 parser.add_argument("--tactile_z_dim", type=int, default=32)
 parser.add_argument("--tactile_aux_weight", type=float, default=1.0)
@@ -283,6 +285,13 @@ PI_OBJECT = args.pi_object_state or args.pi_object_error
 if args.blind_actor:
     if PI_OBJECT or args.tactile_gru or args.pi_ref_skip or not args.human_command_dir:
         parser.error("--blind_actor requires causal human commands and excludes privileged or legacy Actor inputs")
+if args.dual_dr and (not (args.blind_actor and args.wm_object_state and args.dynamic_object
+                          and args.wrist_residual and args.robot == "sharpa")
+                     or args.collect_graph or args.cuda_graph or args.reset_masked or args.eprobe_share
+                     or args.eprobe_graph or args.eprobe_async):
+    parser.error("--dual_dr requires the eager causal Sharpa configuration")
+if args.tacdfm_v2 and not (args.tacdfm and args.dual_dr and args.hist == 10):
+    parser.error("--tacdfm_v2 requires --tacdfm --dual_dr and a 10-frame history")
 if args.tacdfm:
     if not (args.blind_actor and args.wm_object_state and args.dynamic_object and args.wrist_residual and args.robot == "sharpa"):
         parser.error("--tacdfm requires the blind Sharpa Actor and a privileged rigid-object world model")
@@ -374,7 +383,7 @@ args.hand_object_dim = hand_object_dim
 scene_ctx_dim = 0 if frame_scene_ctx is None else frame_scene_ctx.shape[-1]
 with open(os.path.join(args.log_dir, "args.json"), "w") as stream:
     json.dump(vars(args), stream, indent=2)
-layout = XiLayout(robot, dev)
+layout = XiLayout(robot, dev, object_dr=args.dual_dr)
 normalize_xi = layout.normalize
 reward_cfg = RewardCfg(profile=args.reward_profile, w_object_rel=args.object_rel_reward,
                        object_rel_std=args.object_rel_std * args.wuji_reward_std_mult,
@@ -416,14 +425,14 @@ wm = WorldModel(J, layout.dim, use_prev_action=robot.has_action_delay or args.wr
                 object_rotation_geometry=args.wm_object_rotation_geometry, action_dim=mdp.action_dim,
                 kinematic_wrist=args.wrist_residual, scene_ctx_dim=scene_ctx_dim,
                 dex_pd_target=args.wrist_residual, hand_object_dim=hand_object_dim,
-                physical_tactile=args.tacdfm).to(dev)  # fmt: skip
+                physical_tactile=args.tacdfm, tactile_v2=args.tacdfm_v2).to(dev)  # fmt: skip
 with torch.random.fork_rng(devices=[], enabled=args.blind_actor):
     pi = Policy(mdp.obs_dim, GOAL_DIM, mdp.action_dim, hist=Hh, enc_hidden=widths(args.enc_hidden), dec_hidden=widths(args.dec_hidden),
                 context_dim=args.tactile_z_dim if TACTILE_OBS_DIM else 0,
                 context_input_dim=mdp.obs_dim + TACTILE_OBS_DIM if args.tactile_gru else 0,
                 context_hidden=args.tactile_hidden, context_z_dim=args.tactile_z_dim,
                 context_target_dim=OBJECT_STATE_DIM if OBJECT_STATE_DIM else 13,
-                object_state_dim=13 if PI_OBJECT else 0, physical_tactile=args.tacdfm,
+                object_state_dim=13 if PI_OBJECT else 0, physical_tactile=args.tacdfm, tactile_v2=args.tacdfm_v2,
                 **policy_kwargs(vars(args), robot)).to(dev)
 if args.wrist_residual and args.critic_warmup_iters:
     # Warmup establishes a zero-residual baseline under the configured collection noise.
@@ -484,7 +493,8 @@ if args.resume:
     # live policy comes from "pi_live" and the average from "pi_avg"
     ck = torch.load(args.resume, map_location=dev, weights_only=False)
     assert "opt_pi" in ck, f"--resume {args.resume}: no optimizer state (use last.pt)"
-    if (args.blind_actor, args.tacdfm) != (ck["args"].get("blind_actor", False), ck["args"].get("tacdfm", False)):
+    if any(getattr(args, key) != ck["args"].get(key, False)
+           for key in ("blind_actor", "tacdfm", "tacdfm_v2", "dual_dr")):
         raise ValueError("--resume requires the same Phase 3 Actor architecture")
     if robot.kinematic_root and ck["args"].get("reference_layout") != args.reference_layout:
         raise ValueError("--resume requires the causal 3D wrist reference layout")
@@ -542,25 +552,32 @@ def _hand_object(S, O, f):
     return None if sdf is None else sdf.hand_features(kin, S, O, frame_object_ids[f])
 
 
-def _predict_tactile(S, O, f):
-    return wm.predict_tactile(S, O, _hand_object(S, O, f))
+def _tactile_context(geometry, pd_target, xi_n):
+    # ObjectSDF appends nominal mass, inertia diagonal and three bounding-box lengths.
+    return dict(pd_target=pd_target, scene_ctx=geometry[..., -7:], xi_n=xi_n[..., -2:])
 
 
-def _pd_target(a, f):
-    return finger_pd_target(motion.command_joints(f), a) if args.wrist_residual else None
+def _predict_tactile(S, O, f, pd_target=None, xi_n=None):
+    geometry = _hand_object(S, O, f)
+    context = _tactile_context(geometry, pd_target, xi_n) if args.tacdfm_v2 else {}
+    return wm.predict_tactile(S, O, geometry, **context)
 
 
-def _model_step(S, O, a, a_prev, xi_n, f, f1):
+def _pd_target(a, f, bias=None):
+    return finger_pd_target(motion.command_joints(f, bias=bias), a) if args.wrist_residual else None
+
+
+def _model_step(S, O, a, a_prev, xi_n, f, f1, bias=None):
     if args.wrist_residual:
-        reference_root, _ = wrist_step_target(motion, S, f, f1, a, a_prev, CONTROL_DT)
+        reference_root, _ = wrist_step_target(motion, S, f, f1, a, a_prev, CONTROL_DT, bias=bias)
     else:
         reference_root = motion.ref_state(f1)[:4] if robot.kinematic_root else None
     prediction = wm.step(S, a, a_prev, xi_n, O, reference_root=reference_root, scene_ctx=_scene_context(f),
-                         pd_target=_pd_target(a, f), hand_object=_hand_object(S, O, f))
+                         pd_target=_pd_target(a, f, bias), hand_object=_hand_object(S, O, f))
     return prediction if OBJECT_STATE_DIM else (prediction, None)
 
 
-def _wm_rollout(s, a, a_prev, xi, f, object_s=None):
+def _wm_rollout(s, a, a_prev, xi, f, object_s=None, command_bias=None):
     assert_frame_indices(f, motion.num_frames, "world-model replay")
     S = unflatten_state(s[:, 0])
     preds = []
@@ -570,11 +587,14 @@ def _wm_rollout(s, a, a_prev, xi, f, object_s=None):
         fj = f[:, j]
         f1 = motion.next_frame(fj)
         step = model_step_c if hand_object_dim else _model_step
-        S, O = step(S, O, a[:, j], a_prev[:, j], normalize_xi(xi[:, j]), fj, f1)
+        bias = command_bias[:, j] if command_bias is not None else None
+        xi_n = normalize_xi(xi[:, j])
+        S, O = step(S, O, a[:, j], a_prev[:, j], xi_n, fj, f1, bias)
         if OBJECT_STATE_DIM:
             object_preds.append(O)
         if args.tacdfm:
-            tactile_preds.append(predict_tactile_c(S, O, f1))
+            target = _pd_target(a[:, j], fj, bias) if args.tacdfm_v2 else None
+            tactile_preds.append(predict_tactile_c(S, O, f1, target, xi_n))
         preds.append(S)
     robot_preds = tuple(torch.stack([P[i] for P in preds], 1) for i in range(6))
     return (robot_preds, torch.stack(object_preds, 1) if OBJECT_STATE_DIM else None,
@@ -609,16 +629,20 @@ def _imag_action(o_hist, g, a_prev, context, object_hist):
                            args.wrist_translation_limit, args.wrist_rotation_limit), logits
 
 
-def _imag_step(S, O, o_hist, a_prev, f, xi, xi_n, g, context=None, object_hist=None):
+def _actor_goal(S, f, bias=None):
+    return motion.goal(f, K, bias=bias, wrist_position=S[0] if bias is not None else None)
+
+
+def _imag_step(S, O, o_hist, a_prev, f, xi, xi_n, g, context=None, object_hist=None, bias=None):
     a, logits = _imag_action(o_hist, g, a_prev, context, object_hist)
     f1 = motion.next_frame(f)
-    S1, O1 = _model_step(S, O, a, a_prev, xi_n, f, f1)
+    S1, O1 = _model_step(S, O, a, a_prev, xi_n, f, f1, bias)
     o1 = mdp.add_noise(mdp.obs(S1, a, xi, f1))
     o_hist = torch.cat((o_hist[:, 1:], o1.unsqueeze(1)), 1)
     if object_hist is not None:
         actor_obj = flashdex_object_error_features(S1, O1, f1, motion) if args.pi_object_error else flashdex_object_features(O1)
         object_hist = torch.cat((object_hist[:, 1:], actor_obj.unsqueeze(1)), 1)
-    return S1, O1, a, o_hist, f1, motion.goal(f1, K), object_hist, logits
+    return S1, O1, a, o_hist, f1, _actor_goal(S1, f1, bias), object_hist, logits
 
 
 def _imag_step_sensed(S, O, o_hist, a_prev, f, xi, xi_n, g, st, context=None, object_hist=None):
@@ -655,15 +679,21 @@ def _critic_loss(X, Y):
     return F.smooth_l1_loss(critic(X), Y, beta=1.0)
 
 
-def _wm_norm_data(S0, S1, a, a_prev, xi, f, O0=None, O1=None, *, include_touch_inputs=False):
+def _wm_norm_data(S0, S1, a, a_prev, xi, f, O0=None, O1=None, *, include_touch_inputs=False, bias=None):
     reference_root = S1[:4]
     if motion.human_commands is not None:
-        reference_root, _ = wrist_step_target(motion, S0, f, motion.next_frame(f), a, a_prev, CONTROL_DT)
+        reference_root, _ = wrist_step_target(motion, S0, f, motion.next_frame(f), a, a_prev, CONTROL_DT, bias=bias)
     geometry = _hand_object(S0, O0, f)
-    inputs = wm.inputs(S0, a, a_prev, normalize_xi(xi), O0, reference_root=reference_root, scene_ctx=_scene_context(f),
-                       pd_target=_pd_target(a, f), hand_object=geometry)
+    xi_n = normalize_xi(xi)
+    target = _pd_target(a, f, bias)
+    inputs = wm.inputs(S0, a, a_prev, xi_n, O0, reference_root=reference_root, scene_ctx=_scene_context(f),
+                       pd_target=target, hand_object=geometry)
     features = inputs, wm.targets(S0, S1, O0, O1), wm.increments(S0, S1, O0, O1)
     if include_touch_inputs:
+        if bias is not None:
+            next_geometry = _hand_object(S1, O1, motion.next_frame(f))
+            context = _tactile_context(next_geometry, target, xi_n)
+            return (*features, wm.tactile_inputs(S1, O1, next_geometry, **context))
         return (*features, wm.tactile_inputs(S0, O0, geometry))
     return features
 
@@ -721,10 +751,11 @@ def wm_update():
                               failure_starts=failure_starts, failure_frac=args.wm_failure_frac)
     if mirror is not None:
         w = _mirror_windows(w, int(args.wm_batch * args.wm_mirror))
-    S_hat, O_hat, touch_hat = wm_rollout(w["s"], w["a"], w["a_prev"], w["xi"], w["f"], w.get("object_s"))
+    S_hat, O_hat, touch_hat = wm_rollout(w["s"], w["a"], w["a_prev"], w["xi"], w["f"], w.get("object_s"), w.get("command_bias"))
     loss, e_last, obj_mm = wm_err(S_hat, O_hat, w["s1"], w.get("object_s1"), w["mask"])
     if args.tacdfm:
-        touch_loss, touch_stats = tactile_loss(touch_hat, w["tactile1"], w["mask"])
+        touch_loss, *touch_metrics = tactile_loss(touch_hat, w["tactile1"], w["mask"],
+                                                   force_distribution=args.tacdfm_v2)
         loss = loss + args.wm_window * touch_loss
     opt_wm.zero_grad(set_to_none=True)
     loss.backward()
@@ -736,7 +767,7 @@ def wm_update():
     count = m.sum()
     metrics = (loss.detach() / args.wm_window, (e_last.detach() * m).sum() / count.clamp(min=1),
                (obj_mm * m).sum(), count)
-    return (*metrics, touch_stats) if args.tacdfm else metrics
+    return (*metrics, *touch_metrics) if args.tacdfm else metrics
 
 
 def sample_valid_starts(B: int, horizon: int):
@@ -809,6 +840,7 @@ def policy_update(update_actor=True, horizon=None):
     O = s["object_s"] if OBJECT_STATE_DIM else None
     xi, f, a_prev = s["xi"], s["f"], s["a_prev"]
     xi_n = normalize_xi(xi)
+    bias = s.get("command_bias")
     if pipe.stateful:  # the observations the policy actually saw, and the sensing state after the last one
         o_hist, st = h["o"], pipe.unpack(s["obs_state"])
     elif args.blind_actor:
@@ -838,11 +870,12 @@ def policy_update(update_actor=True, horizon=None):
         object_hist = None
     set_requires_grad(wm, False)
     B = args.pi_batch
-    g0 = motion.goal(f, K)
+    g0 = _actor_goal(S, f, bias)
     g = g0
     S0 = S
     Ss, Os, As, Aps, Fs, logits_energy = [], [], [], [], [], []
     for _ in range(horizon):
+        f0 = f
         Aps.append(a_prev)
         if pipe.stateful:
             S, O, a_prev, o_hist, f, g, st, object_hist, logits = imag_step_sensed(
@@ -850,11 +883,12 @@ def policy_update(update_actor=True, horizon=None):
             )
         else:
             S, O, a_prev, o_hist, f, g, object_hist, logits = imag_step(
-                S, O, o_hist, a_prev, f, xi, xi_n, g, context, object_hist
+                S, O, o_hist, a_prev, f, xi, xi_n, g, context, object_hist, bias
             )
         if args.tacdfm:
             with torch.no_grad():
-                touch_hat = predict_tactile_c(S, O, f)
+                target = _pd_target(a_prev, f0, bias) if args.tacdfm_v2 else None
+                touch_hat = predict_tactile_c(S, O, f, target, xi_n)
             hidden, context = pi.tactile_encoder.imagined_step(touch_hat, hidden)
         Ss.append(S), Os.append(O), As.append(a_prev), Fs.append(f)
         if args.wrist_residual and update_actor:
@@ -977,7 +1011,7 @@ env = TrackingSim(sim_cfg, args.num_envs, robot, motion, mdp, dev, gamma=args.ga
                   residual_scale=args.action_residual_scale,
                   residual_clip=args.action_residual_clip,
                   residual_ema=args.action_residual_ema, context_mjcfs=context_mjcfs,
-                  physical_tactile=args.tacdfm)
+                  physical_tactile=args.tacdfm, tactile_v2=args.tacdfm_v2, dual_dr=args.dual_dr, dr_seed=args.seed)
 if args.action_mode == "dex_residual":
     print(f"action_mode=dex_residual | action_dim={mdp.action_dim} | scale={args.action_residual_scale} clip={args.action_residual_clip} rad "
           f"ema={args.action_residual_ema} | wrist envelope={args.wrist_translation_limit} m/{args.wrist_rotation_limit} rad | target = command + residual", flush=True)
@@ -987,7 +1021,7 @@ if INIT_BINS is not None:  # --resume: the checkpoint's reset-sampler statistics
 buffer = ReplayBuffer(args.buffer_steps, args.num_envs, dev, J, layout.dim,
                       mdp.obs_dim if pipe.stateful or args.blind_actor else None, pipe.state_dim if pipe.stateful else None,
                       OBJECT_STATE_DIM, TACTILE_OBS_DIM, action_dim=mdp.action_dim,
-                      track_failures=bool(args.wm_failure_frac), tactile_properties=args.tacdfm)  # fmt: skip
+                      track_failures=bool(args.wm_failure_frac), tactile_properties=args.tacdfm, command_dr=args.dual_dr)  # fmt: skip
 obs_hist = torch.zeros(args.num_envs, Hh, mdp.obs_dim, device=dev)
 tactile_hist = torch.zeros(args.num_envs, Hh, TACTILE_DIM, device=dev) if args.tactile_gru else None
 tactile_hidden_state = None
@@ -1117,7 +1151,7 @@ def collect(n_steps: int, stats: dict):
             object_hist = torch.where(fresh[:, None, None], obj.unsqueeze(1).expand_as(object_hist),
                                       torch.cat((object_hist[:, 1:], obj.unsqueeze(1)), 1))
             pi.object_norm.update(obj)
-        g = motion.goal(env.f, K)
+        g = env.command_goal(K) if args.dual_dr else motion.goal(env.f, K)
         pi.obs_norm.update(o)
         pi.goal_norm.update(g)
         context = pi.encode_context(torch.cat((obs_hist, tactile_hist), -1))[0] if args.tactile_gru else None
@@ -1141,7 +1175,7 @@ def collect(n_steps: int, stats: dict):
         S0, S1 = unflatten_state(out["s"]), unflatten_state(out["s1"])
         wm_in, wm_out, wm_inc, *touch_inputs = (wm_norm_data_c if args.compile_more or hand_object_dim else _wm_norm_data)(
             S0, S1, out["a"], out["a_prev"], out["xi"], out["f"], out.get("object_s"), out.get("object_s1"),
-            include_touch_inputs=args.tacdfm)
+            include_touch_inputs=args.tacdfm, bias=out.get("command_bias"))
         wm.in_norm.update(wm_in)
         wm.out_norm.update(wm_out)
         wm.inc_norm.update(wm_inc)
@@ -1391,6 +1425,7 @@ log_path = os.path.join(args.log_dir, "train_log.csv")
 header = ("iteration,wall_h,sim_steps,wm_loss,wm_err8,pi_loss,v_loss,imag_rew,pi_gradnorm,imag_survival,sim_rew,ep_len,ep_ret_norm,term_frac,task_object_fail_frac,it_per_s,lr"
           ",pi_lr,pi_mult,nonfinite" + (",tactile_aux_loss" if args.tactile_gru else "")
           + (",L_rec,wm_tac_f1,wm_tac_force_N,wm_tac_precision,wm_tac_recall" if args.tacdfm else "")
+          + (",wm_tac_force_median_N,wm_tac_force_mae_N,wm_tac_asinh_mae" if args.tacdfm_v2 else "")
           + (",finger_sat" if args.wrist_residual else "")
           + ("," + ",".join(REWARD_TERM_NAMES) if args.reward_term_log else "")
           + ",horizon,imag_gap" + (",wm_obj_mm" if OBJECT_STATE_DIM else "")
@@ -1505,12 +1540,17 @@ for it in range(start_it, args.iterations):
         if args.tactile_gru:
             extra.append(mean(agg["aux"]))
         if args.tacdfm:
-            tp, fp, fn, force_sum, support = torch.stack(agg["touch_stats"]).sum(0)
+            tp, fp, fn, force_sum, support, *asinh_sum = torch.stack(agg["touch_stats"]).sum(0)
             tac_f1 = float(2 * tp / (2 * tp + fp + fn).clamp_min(1))
             tac_force = float(force_sum / support.clamp_min(1))
             tac_precision = float(tp / (tp + fp).clamp_min(1))
             tac_recall = float(tp / (tp + fn).clamp_min(1))
             extra.extend((mean(agg["aux"]) if agg["aux"] else "", tac_f1, tac_force, tac_precision, tac_recall))
+            if args.tacdfm_v2:
+                # Exact component median in the last real WM minibatch in this log interval.
+                median = float(torch.nanquantile(touch[1], .5).nan_to_num(nan=0.))
+                asinh_mae = float(asinh_sum[0] / support.clamp_min(1))
+                extra.extend((median, tac_force, asinh_mae))
         if "finger_sat" in log_header:
             extra.append(mean(agg["sat"]))
         if args.reward_term_log:
@@ -1539,6 +1579,8 @@ for it in range(start_it, args.iterations):
         aux_text = f" aux {mean(agg['aux']):.4f}" if args.tactile_gru else ""
         if args.tacdfm:
             aux_text = f" L_rec {mean(agg['aux']):.4f} wm_tac_f1 {tac_f1:.3f} wm_tac_force_N {tac_force:.3f}"
+        if args.tacdfm_v2:
+            aux_text += f" median_N {median:.3f} asinh_mae {asinh_mae:.3f}"
         gap_text = f"{imag_gap:+.3f}" if agg["ir"] else "n/a"
         print(f"it {it + 1} | H={horizon} | {wall_h:.3f} h | wm {row[3]:.4f} e8 {row[4]:.4f}{obj_mm_text} | pi {row[5]:.3f} v {row[6]:.4f} imag_r {row[7]:.3f} surv {row[9]:.3f}{aux_text} "
               f"| sim_r {row[10]:.3f} imag_gap {gap_text} ep_len {row[11]:.1f} ep_ret {row[12]:.3f} term {term_frac:.2f} task_fail {task_fail_frac:.2f} | {ips:.2f} it/s | {timing_text}", flush=True)  # fmt: skip

@@ -9,13 +9,17 @@ mjlab has one, and its values are read back from the model into xi.
 
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 from dataclasses import dataclass, field
+
+import numpy as np
 from typing import TYPE_CHECKING
 
 import mujoco
 import torch
+import warp as wp
 from mjlab.envs.mdp import dr
 from mjlab.managers.event_manager import RecomputeLevel
 from mjlab.managers.scene_entity_config import SceneEntityCfg
@@ -76,7 +80,7 @@ def _match(patterns: dict[str, float], names, default: float = 0.0) -> list[floa
 class XiLayout:
     """Slices of xi and its normalization (center, half-range) for the networks."""
 
-    def __init__(self, robot: RobotSpec, device: str):
+    def __init__(self, robot: RobotSpec, device: str, object_dr: bool = False):
         c, s = robot.dr, robot.sensing
         J = robot.num_joints
         self.slices: dict[str, slice] = {}
@@ -118,6 +122,10 @@ class XiLayout:
         if s.joint_vel_filter is not None:
             lo, hi = s.joint_vel_filter.tau_scale_range
             add("qd_tau_scale", [(lo + hi) / 2], [max((hi - lo) / 2, 1e-6)])
+        if object_dr:
+            for name, (lo, hi) in (("object_log_mass", MASS_SCALE), ("object_log_friction", FRICTION_SCALE)):
+                low, high = math.log(lo), math.log(hi)
+                add(name, [(low + high) / 2], [(high - low) / 2])
         self.dim = len(centers)
         self.center = torch.tensor(centers, device=device)
         self.scale = torch.tensor(scales, device=device)
@@ -258,3 +266,122 @@ class DomainRandomizer:
             xi[env_ids, L.slices["gyro_bias"]] = torch.empty(n, 3, device=dev).uniform_(-s.imu.gyro_bias, s.imu.gyro_bias)
         if s.joint_vel_filter is not None:
             xi[env_ids, L.slices["qd_tau_scale"]] = torch.empty(n, 1, device=dev).uniform_(*s.joint_vel_filter.tau_scale_range)
+
+
+MASS_SCALE = (0.5, 2.5)
+FRICTION_SCALE = (0.5, 1.5)
+
+
+@dataclass(frozen=True)
+class ObjectCommandPerturbation:
+    mass: float = 1.0
+    friction: float = 1.0
+    command_seed: int | None = None
+
+    def __post_init__(self):
+        if not (MASS_SCALE[0] <= self.mass <= MASS_SCALE[1]
+                and FRICTION_SCALE[0] <= self.friction <= FRICTION_SCALE[1]):
+            raise ValueError("test mass and friction must be in the training DR envelope")
+
+    def clip_bias(self, names, joints, device):
+        """Stable by clip name, independent of rollout order, split or policy."""
+        limits = torch.tensor([.015] * 3 + [.08] * joints)
+        if self.command_seed is None:
+            return torch.zeros((len(names), len(limits)), device=device)
+        rows = []
+        for name in names:
+            key = hashlib.sha256(f"{self.command_seed}:{name}".encode()).digest()
+            rng = torch.Generator().manual_seed(int.from_bytes(key[:8], "little"))
+            rows.append((2 * torch.rand(len(limits), generator=rng) - 1) * limits)
+        return torch.stack(rows).to(device)
+
+
+class ObjectCommandDR:
+    """Apply object-specific physical scalings and expose their private log scales."""
+
+    fields = ("body_mass", "body_inertia", "body_subtreemass", "body_invweight0", "dof_invweight0", "geom_friction")
+
+    def __init__(self, env, perturbation, seed):
+        self.env, self.perturbation = env, perturbation
+        self.sample = not env.eval_mode
+        self.physics = self.sample or perturbation.mass != 1. or perturbation.friction != 1.
+        dev = env.device
+        self.rng = torch.Generator(device=dev).manual_seed(seed + 35819)
+        self.limits = torch.tensor([.015] * 3 + [.08] * env.J, device=dev)
+        self.bias = torch.zeros((env.N, len(self.limits)), device=dev)
+        self.fixed_bias = perturbation.clip_bias(env.motion.names, env.J, dev) if env.eval_mode else None
+        if not self.physics:
+            return
+
+        # Each randomized object is one independent rigid body with a free joint.
+        # Scaling its entire inertia scales the corresponding inverse weights by 1/m_scale.
+        sim = env.sim
+        model = sim.mj_model
+        ids = env._property_body_ids.cpu().numpy()
+        if not (np.all(model.body_parentid[ids] == 0) and np.all(model.body_jntnum[ids] == 1)
+                and not np.isin(model.body_parentid[1:], ids).any()
+                and np.all(model.jnt_type[model.body_jntadr[ids]] == mujoco.mjtJoint.mjJNT_FREE)):
+            raise ValueError("object DR requires independent one-body free objects")
+        self.bodies = env._property_body_ids
+        self.dofs = torch.stack([obj.indexing.free_joint_v_adr for obj in env.objects])
+        body_slot = np.full(model.nbody, -1)
+        body_slot[ids] = np.arange(len(ids))
+        slot = body_slot[model.geom_bodyid]
+        geom_mask = (slot >= 0) & ((model.geom_contype != 0) | (model.geom_conaffinity != 0))
+        self.geoms = torch.as_tensor(np.flatnonzero(geom_mask), device=dev)
+        self.geom_slots = torch.as_tensor(slot[geom_mask], device=dev)
+        if set(slot[geom_mask]) != set(range(len(ids))):
+            raise ValueError("every randomized object must have active collision geometry")
+
+        self.nominal_meaninertia = float(model.stat.meaninertia)
+        self.meaninertia = torch.full((env.N,), self.nominal_meaninertia, device=dev)
+        sim.wp_model.stat.meaninertia = wp.from_torch(self.meaninertia)
+        # A free body's 6x6 mass block contributes the trace below, including the
+        # parallel-axis contribution. The convergence statistic is per world too.
+        mass = model.body_mass[ids]
+        trace = 3 * mass + model.body_inertia[ids].sum(-1) + 2 * mass * (model.body_ipos[ids]**2).sum(-1)
+        self.meaninertia_contribution = torch.as_tensor(trace / model.nv, dtype=torch.float32, device=dev)
+
+        # geom_friction is already expanded by the robot randomizer. Recapture after
+        # changing both its neighboring model fields and the solver statistic pointer.
+        sim.expand_model_fields(self.fields[:-1])
+        self.base = {field: sim.get_default_field(field) for field in self.fields}
+        for field in self.fields:
+            tensor = getattr(sim.model, field)
+            if tensor.shape[0] != env.N or (env.N > 1 and tensor.stride(0) == 0):
+                raise RuntimeError(f"{field} must have independent storage per Warp world")
+
+    def apply_physics(self, env_ids, mass, friction):
+        """Set absolute scales from nominal fields. No stale inactive-object values survive reset."""
+        env = self.env
+        env.xi[env_ids, env.layout.slices["object_log_mass"]] = mass.log()[:, None]
+        env.xi[env_ids, env.layout.slices["object_log_friction"]] = friction.log()[:, None]
+        if not self.physics:
+            return
+        active = env.active_object_index[env_ids]
+        scales = torch.where(active[:, None] == torch.arange(len(self.bodies), device=env.device), mass[:, None], 1.)
+        rows = env_ids[:, None]
+        model, base = env.sim.model, self.base
+        b, d = self.bodies, self.dofs
+        model.body_mass[rows, b] = base["body_mass"][b] * scales
+        model.body_inertia[rows, b] = base["body_inertia"][b] * scales[..., None]
+        model.body_subtreemass[rows, b] = base["body_subtreemass"][b] * scales
+        model.body_subtreemass[env_ids, 0] = base["body_subtreemass"][0] + (base["body_mass"][b] * (scales - 1.)).sum(-1)
+        self.meaninertia[env_ids] = self.nominal_meaninertia + (self.meaninertia_contribution * (scales - 1.)).sum(-1)
+        model.body_invweight0[rows, b] = base["body_invweight0"][b] / scales[..., None]
+        model.dof_invweight0[env_ids[:, None, None], d] = base["dof_invweight0"][d] / scales[..., None]
+        mu = torch.where(active[:, None] == self.geom_slots, friction[:, None], 1.)
+        model.geom_friction[rows, self.geoms, :2] = base["geom_friction"][self.geoms, :2] * mu[..., None]
+
+    def reset(self, env_ids, clip_ids):
+        n = len(env_ids)
+        if self.sample:
+            log_m = torch.empty(n, device=self.env.device).uniform_(*(math.log(x) for x in MASS_SCALE), generator=self.rng)
+            friction = torch.empty_like(log_m).uniform_(*FRICTION_SCALE, generator=self.rng)
+            self.bias[env_ids] = (2 * torch.rand((n, len(self.limits)), device=self.env.device, generator=self.rng)-1) * self.limits
+            mass = log_m.exp()
+        else:
+            mass = torch.full((n,), self.perturbation.mass, device=self.env.device)
+            friction = torch.full_like(mass, self.perturbation.friction)
+            self.bias[env_ids] = self.fixed_bias[clip_ids]
+        self.apply_physics(env_ids, mass, friction)

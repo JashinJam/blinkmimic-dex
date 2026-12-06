@@ -92,7 +92,7 @@ class WorldModel(nn.Module):
                  object_state_dim: int = 0, object_rotation_geometry: bool = False,
                  action_dim: int | None = None, kinematic_wrist: bool = False,
                  scene_ctx_dim: int = 0, dex_pd_target: bool = False, hand_object_dim: int = 0,
-                 physical_tactile: bool = False):  # fmt: skip
+                 physical_tactile: bool = False, tactile_v2: bool = False):  # fmt: skip
         """``contact_modes`` (InstantTrack): the last layer predicts the two feet's next-step ground contact
         and one increment head per contact mode (flight, left, right, double support); the increment is the
         mixture of the heads weighted by the predicted mode probabilities, so each head stays smooth within
@@ -134,20 +134,26 @@ class WorldModel(nn.Module):
         self.inc_norm = RunningNorm(self.out_dim, eps=1e-4)
         self.tactile_head = None
         self.tactile_input_norm = None
+        self.tactile_v2 = tactile_v2
         if physical_tactile:
             if object_state_dim != 13 or not hand_object_dim:
                 raise ValueError("physical tactile prediction needs rigid object and next-state SDF features")
             tactile_in = 2 * num_j + object_state_dim + hand_object_dim
+            if tactile_v2:
+                tactile_in += num_j + 6 + 7 + 2
             self.tactile_input_norm = RunningNorm(tactile_in)
             with torch.random.fork_rng(devices=[]):
-                self.tactile_head = mlp(tactile_in, [128, 64], PAD_DIM, act=nn.SiLU)
+                widths = [512, 256] if tactile_v2 else [128, 64]
+                self.tactile_head = mlp(tactile_in, widths, PAD_DIM, act=nn.SiLU)
 
-    @staticmethod
-    def tactile_inputs(state, obj, hand_object):
-        return torch.cat((state[4], .1 * state[5], obj, hand_object), -1)
+    def tactile_inputs(self, state, obj, hand_object, *, pd_target=None, scene_ctx=None, xi_n=None):
+        q, qd = state[4:6]
+        if self.tactile_v2:
+            return torch.cat((q, .1 * qd, pd_target - q, *state[2:4], obj, hand_object, scene_ctx, xi_n), -1)
+        return torch.cat((q, .1 * qd, obj, hand_object), -1)
 
-    def predict_tactile(self, state, obj, hand_object):
-        features = self.tactile_input_norm(self.tactile_inputs(state, obj, hand_object))
+    def predict_tactile(self, state, obj, hand_object, **context):
+        features = self.tactile_input_norm(self.tactile_inputs(state, obj, hand_object, **context))
         return run_mlp(self.tactile_head, features)
 
     def inputs(self, S, a, a_prev, xi_n, object_state=None, *, reference_root=None, scene_ctx=None,
@@ -358,7 +364,7 @@ class Policy(nn.Module):
                  enc_hidden=(2048, 1024, 512, 256), dec_hidden=(2048, 1024, 512, 256), ref_skip=None,
                  context_dim: int = 0, context_input_dim: int = 0, context_hidden: int = 128,
                  context_z_dim: int = 32, context_target_dim: int = 13,
-                 object_state_dim: int = 0, physical_tactile: bool = False):  # fmt: skip
+                 object_state_dim: int = 0, physical_tactile: bool = False, tactile_v2: bool = False):  # fmt: skip
         super().__init__()
         self.hist = hist
         self.context_dim = int(context_dim)
@@ -366,7 +372,7 @@ class Policy(nn.Module):
         if physical_tactile:
             if self.object_state_dim or not self.context_dim or ref_skip is not None:
                 raise ValueError("the physical tactile Actor requires causal external goals and zero object channels")
-            self.tactile_encoder = PadContext(context_hidden, context_z_dim)
+            self.tactile_encoder = PadContext(context_hidden, context_z_dim, finite_window=tactile_v2)
         elif self.context_dim:
             if context_input_dim <= 0:
                 raise ValueError("context_input_dim is required when context_dim is enabled")

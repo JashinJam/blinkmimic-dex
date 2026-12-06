@@ -29,6 +29,12 @@ parser.add_argument("--live_policy", action="store_true", help="load pi_live ins
 parser.add_argument("--blind_actor", action="store_true", help="build the Phase 3 reference-free proprioception path in watch mode")
 parser.add_argument("--tacdfm", action="store_true", help="enable physical pads when building a Phase 3 evaluator without a checkpoint")
 parser.add_argument("--diagnose_tacdfm", action="store_true", help="score the separate training-only reconstruction on physical contact frames")
+parser.add_argument("--tacdfm_v2", action="store_true")
+parser.add_argument("--dual_dr", action="store_true")
+parser.add_argument("--object_mass_scale", type=float, default=1.)
+parser.add_argument("--object_friction_scale", type=float, default=1.)
+parser.add_argument("--command_bias_seed", type=int)
+parser.add_argument("--mass_sensitivity", action="store_true", help="record contact-frame mass estimates for the paired H3 test")
 parser.add_argument("--zero_residual", action="store_true", help="run the zero-action reference policy without a checkpoint")
 parser.add_argument("--goal_frames", type=int, default=None, help="reference history length; training checkpoint has priority")
 parser.add_argument("--reward_profile", choices=["blinkmimic", "wuji_v1"], default="blinkmimic")
@@ -98,7 +104,7 @@ import torch
 
 import blinkmimic.networks as networks
 from blinkmimic.actions import WRIST_ROTATION, WRIST_TRANSLATION
-from blinkmimic.dr import XiLayout
+from blinkmimic.dr import ObjectCommandPerturbation, XiLayout
 from blinkmimic.env import TACTILE_DIM, TrackingSim, make_sim, resolve_context_mjcfs, resolve_object_mjcfs
 from blinkmimic.kinematics import Kinematics
 from blinkmimic.mdp import MAX_STEP_REWARD, MDP, RewardCfg, flashdex_object_error_features, flashdex_object_features
@@ -140,6 +146,11 @@ loaded_checkpoint = torch.load(args.ckpt, map_location="cpu", weights_only=True)
 phase3 = loaded_checkpoint["args"] if loaded_checkpoint is not None else vars(args)
 blind_actor = bool(phase3.get("blind_actor", False))
 physical_tactile = bool(phase3.get("tacdfm", False))
+tactile_v2 = bool(phase3.get("tacdfm_v2", False))
+dual_dr = bool(phase3.get("dual_dr", False))
+perturbation = ObjectCommandPerturbation(args.object_mass_scale, args.object_friction_scale, args.command_bias_seed)
+if args.mass_sensitivity and not (args.diagnose_tacdfm and tactile_v2):
+    raise ValueError("--mass_sensitivity requires Phase 3.5 H3 diagnostics")
 if args.dr_from:
     robot = transfer_dr(robot, robot if args.dr_from == "self" else get_robot(args.dr_from), args.dr_parts)
     print("pd_gain_scale on this robot:", robot.dr.pd_gain_scale)
@@ -151,7 +162,7 @@ object_mjcfs = resolve_object_mjcfs(args.object_mjcf_dir, motion.clip_object_ids
 context_mjcfs = resolve_context_mjcfs(args.context_manifest, motion.names)
 object_count = len(object_mjcfs) if object_mjcfs is not None else int(args.object_mjcf is not None)
 object_count += len(set(context_mjcfs.values()))
-mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), XiLayout(robot, dev).dim, robot.sensing,
+mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), XiLayout(robot, dev, object_dr=dual_dr).dim, robot.sensing,
           cfg=RewardCfg(profile=args.reward_profile),
           include_root_position_error=robot.include_root_position_error, wrist_residual=args.wrist_residual,
           proprio_only=blind_actor)
@@ -232,6 +243,7 @@ def evaluate(env: TrackingSim, ck: dict | None, record: str | None = None) -> di
                     context_input_dim=mdp.obs_dim + TACTILE_DIM if tactile else 0,
                     context_hidden=tactile_hidden, context_z_dim=tactile_z_dim,
                     context_target_dim=13, object_state_dim=13 if privileged_object else 0, physical_tactile=tacdfm,
+                    tactile_v2=bool(a_.get("tacdfm_v2", False)),
                     **policy_kwargs(a_, robot)).to(dev)  # fmt: skip
         weights = "pi_live" if args.live_policy else "pi"
         if weights not in ck:
@@ -246,7 +258,7 @@ def evaluate(env: TrackingSim, ck: dict | None, record: str | None = None) -> di
         decoder = TacReconstruction(mdp.obs_dim * Hh, tactile_z_dim).to(dev)
         decoder.load_state_dict(ck["rec_live" if args.live_policy else "rec"])
         decoder.eval()
-    h3_errors, h3_masks = [], []
+    h3_errors, h3_masks, mass_observations = [], [], []
     ids = torch.arange(N, device=dev)
     env.done_eval[:] = False
     env.failed_eval[:] = False
@@ -358,6 +370,9 @@ def evaluate(env: TrackingSim, ck: dict | None, record: str | None = None) -> di
         target = reconstruction_target(S, env.object_state(), env.tactile_object_properties())
         h3_errors.append(reconstruction_errors(pred, target))
         h3_masks.append(valid & (touch.view(N, PAD_COUNT, PAD_WIDTH)[..., 0] > .5).any(-1))
+        if args.mass_sensitivity:
+            local_frame = env.f - motion.clip_start[clip_of]
+            mass_observations.append((local_frame.clone(), pred[:, 15].exp(), target[:, 15].exp()))
 
     while not bool(env.done_eval.all()):
         S = env.state()
@@ -483,6 +498,10 @@ def evaluate(env: TrackingSim, ck: dict | None, record: str | None = None) -> di
         res["human_command_anchor"] = args.human_command_anchor
         res["eval_init_human_command"] = args.eval_init_human_command
         res["wrist_translation_limit"], res["wrist_rotation_limit"] = limits
+    if env.object_command_dr is not None:
+        res["evaluation_dr"] = dict(mass_scale=perturbation.mass, friction_scale=perturbation.friction,
+                                    command_bias_seed=perturbation.command_seed,
+                                    command_bias_by_clip=dict(zip(motion.names, env.command_bias[:C].tolist())))
     if decoder is not None:
         names = ("position_cm", "orientation_deg", "linear_velocity_mps", "angular_velocity_radps",
                  "mass_relative_pct", "inertia_log_error")
@@ -494,6 +513,14 @@ def evaluate(env: TrackingSim, ck: dict | None, record: str | None = None) -> di
                                contact_frames_by_clip=dict(zip(motion.names, mask.sum(0).tolist())),
                                metrics={name: dict(mean=float(x.mean()), median=float(torch.quantile(x, .5))) if len(x) else None
                                         for name, x in zip(names, selected.T)})
+        if args.mass_sensitivity:
+            frames, predictions, targets = (torch.stack(v) for v in zip(*mass_observations))
+            res["h3_mass_samples"] = {
+                name: dict(frame=frames[:, i][mask[:, i]].tolist(),
+                           predicted_mass_kg=predictions[:, i][mask[:, i]].tolist(),
+                           actual_mass_kg=targets[:, i][mask[:, i]].tolist())
+                for i, name in enumerate(motion.names)
+            }
     if dynamic_object_eval:
         res["object_pos_threshold_m"] = OBJECT_POS_SUCCESS_M
         res["object_rot_threshold_deg"] = OBJECT_ROT_SUCCESS_DEG
@@ -519,7 +546,8 @@ env = TrackingSim(sim_cfg, N, robot, motion, mdp, dev, eval_mode=True, randomize
                   residual_clip=args.action_residual_clip,
                   residual_ema=0.5 if args.action_residual_ema is None else args.action_residual_ema,
                   context_mjcfs=context_mjcfs, human_command_anchor=args.human_command_anchor,
-                  eval_init_human_command=args.eval_init_human_command, physical_tactile=physical_tactile)
+                  eval_init_human_command=args.eval_init_human_command, physical_tactile=physical_tactile,
+                  tactile_v2=tactile_v2, dual_dr=dual_dr, perturbation=perturbation)
 if args.zero_residual:
     res = evaluate(env, None, args.record)
     print(json.dumps({k: v for k, v in res.items() if k != "per_clip"}, indent=1))

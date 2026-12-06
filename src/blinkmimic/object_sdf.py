@@ -167,17 +167,29 @@ class ObjectSDF(torch.nn.Module):
         lo, hi = self.lower[ids, None], self.upper[ids, None]
         clamped = p.clamp(lo, hi)
         u = (clamped - lo) / (hi - lo)
-        xy = 2 * u[..., :2] - 1
-        uz = u[..., 2]
-        # grid_sample's border mode has zero coordinate gradient on the
-        # volume faces. The packed object boundaries are interior to the atlas.
-        uz = torch.where((uz == 0) | (uz == 1), uz.detach(), uz)
-        z_idx = ids[:, None].to(u.dtype) * (GRID_SIZE + 2) + 1 + uz * (GRID_SIZE - 1)
-        z = 2 * z_idx / (self.packed_grid.shape[2] - 1) - 1
-        coords = torch.cat((xy, z.unsqueeze(-1)), dim=-1)
-        result = F.grid_sample(self.packed_grid, coords[None, :, :, None],
-                               mode="bilinear", padding_mode="border", align_corners=True)
-        result = result[0, :, :, :, 0].permute(1, 2, 0)
+        # Work in the object's local voxel coordinates. Normalizing atlas z and
+        # mapping it back in grid_sample loses fractional precision across assets.
+        xyz = u * (GRID_SIZE - 1)
+        border = (p <= lo) | (p >= hi)
+        xyz = torch.where(border, xyz.detach(), xyz)
+        lower = xyz.floor().long()
+        upper = (lower + 1).clamp_max(GRID_SIZE - 1)
+        weight = xyz - lower
+        flat_atlas = self.packed_grid.reshape(4, -1)
+        zoffset = (ids[:, None] * (GRID_SIZE + 2) + 1) * GRID_SIZE**2
+
+        def voxel(x, y, z):
+            return flat_atlas[:, zoffset + (z * GRID_SIZE + y) * GRID_SIZE + x].permute(1, 2, 0)
+
+        x0, y0, z0 = lower.unbind(-1)
+        x1, y1, z1 = upper.unbind(-1)
+        sx, sy, sz = weight.unbind(-1)
+        def plane(z):
+            a = torch.lerp(voxel(x0, y0, z), voxel(x1, y0, z), sx[..., None])
+            b = torch.lerp(voxel(x0, y1, z), voxel(x1, y1, z), sx[..., None])
+            return torch.lerp(a, b, sy[..., None])
+
+        result = torch.lerp(plane(z0), plane(z1), sz[..., None])
         outside = p - clamped
         offset = torch.linalg.vector_norm(outside, dim=-1, keepdim=True)
         normal = F.normalize(result[..., 1:], dim=-1, eps=1e-6)

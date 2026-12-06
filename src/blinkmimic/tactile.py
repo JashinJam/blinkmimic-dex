@@ -8,7 +8,7 @@ import torch
 import warp as wp
 from mujoco_warp._src.support import contact_force_fn, vec5
 
-from .tacdfm import FORCE_SCALE_N, PAD_COUNT, PAD_WIDTH
+from .tacdfm import FORCE_SCALE_N, MAX_PAD_FORCE_N, PAD_COUNT, PAD_WIDTH
 
 FINGERS = ("thumb", "index", "middle", "ring", "pinky")
 PAD_NAMES = tuple(f"{finger}_{segment}" for segment in ("distal", "middle") for finger in FINGERS) + ("palm",)
@@ -110,8 +110,9 @@ def _accumulate_contacts(
 class SharpaPadSensor:
     """Pad-origin coordinates use each pad's collision-center offset in its body axes."""
 
-    def __init__(self, sim, num_envs, num_objects, multiple_objects, device):
+    def __init__(self, sim, num_envs, num_objects, multiple_objects, device, saturate=False):
         self.sim, self.num_envs, self.device = sim, num_envs, torch.device(device)
+        self.saturate = saturate
         model = sim.mj_model
         geom_pad, bodies, centers, self.mapping = sharpa_pad_layout(model)
         object_geom = np.full(model.ngeom, -1, dtype=np.int32)
@@ -164,6 +165,11 @@ class SharpaPadSensor:
         normal = torch.where(valid, normal.reshape(self.num_envs, PAD_COUNT), 0.)
         flag = normal > 0
         force = torch.where(flag[..., None], force.reshape(self.num_envs, PAD_COUNT, 3), 0.)
+        if self.saturate:
+            norm = force.norm(dim=-1, keepdim=True)
+            # Leave float32 round-off at the cap on the physical side of 30 N.
+            cap = MAX_PAD_FORCE_N * (1 - 2 * torch.finfo(force.dtype).eps)
+            force = force * (cap / norm.clamp_min(cap))
         centroid = position.reshape_as(force) / normal[..., None].clamp_min(1e-12) * 100.
         centroid = torch.where(flag[..., None], centroid, 0.)
         signal = torch.cat((flag[..., None].float(), torch.asinh(force / FORCE_SCALE_N), centroid), dim=-1)

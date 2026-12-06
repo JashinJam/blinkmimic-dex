@@ -12,11 +12,12 @@ import numpy as np
 import torch
 
 from blinkmimic.env import TrackingSim
+from blinkmimic.tacdfm import MAX_PAD_FORCE_N
 from blinkmimic.tactile import PAD_NAMES
 from eval_hold_stability import checkpoint_for_nominal_commands
 
 
-def check(frozen, output):
+def check(frozen, output, saturation=False):
 
     source = frozen/"train"
     # Exercise the same scene and all 29 recorded grasps, including failed MT trajectories.
@@ -32,6 +33,7 @@ def check(frozen, output):
 
         def instrumented_init(self, *args, **kwargs):
             kwargs["physical_tactile"] = True
+            kwargs["tactile_v2"] = saturation
             init(self, *args, **kwargs)
 
         with patch.object(TrackingSim, "__init__", instrumented_init), patch.object(sys, "argv", native):
@@ -99,17 +101,23 @@ def check(frozen, output):
                        and row["max_centroid_radius_cm"] < 5.0
                        and .1 <= row["median_force_over_weight"] <= 10.]
     passed = maximum < 1e5 and bool(reference_clips)
+    max_pad_force = float(np.linalg.norm(force[alive].astype(np.float64), axis=-1).max())
+    if saturation:
+        passed = bool(no_contact.any() and MAX_PAD_FORCE_N-.01 <= max_pad_force <= MAX_PAD_FORCE_N)
     result = dict(passed=passed, compiled_mjwarp="3.11.0", observed_pads=PAD_NAMES, mapping=env.pad_sensor.mapping,
                   inactive_pad_max_error=0., peak_total_normal_N=maximum, max_centroid_radius_cm=radius,
-                  reference_clips=reference_clips, clips=per_clip)
+                  reference_clips=reference_clips, clips=per_clip, saturation=saturation,
+                  max_pad_force_N=max_pad_force, zero_contact_frames=int(no_contact.sum()))
     output.write_text(json.dumps(result, indent=2, allow_nan=False)+"\n")
     print(json.dumps(result, indent=2, allow_nan=False))
-    assert passed, "no replay contains both empty-air frames and physically plausible lifted thumb/finger contact"
+    assert passed, ("failed force saturation or zero-contact replay" if saturation else
+                    "no replay contains both empty-air frames and physically plausible lifted thumb/finger contact")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--frozen", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--saturation", action="store_true")
     args = parser.parse_args()
-    check(args.frozen, args.output)
+    check(args.frozen, args.output, args.saturation)

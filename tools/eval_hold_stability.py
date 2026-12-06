@@ -131,9 +131,12 @@ def run(args):
             native += ["--human_command_dir", str(args.human_command_dir), "--eval_init_human_command"]
         if args.live_policy:
             native.append("--live_policy")
-        for flag in ("blind_actor", "tacdfm"):
+        for flag in ("blind_actor", "tacdfm", "tacdfm_v2", "dual_dr"):
             if ck["args"].get(flag):
                 native.append("--" + flag)
+        for name in ("object_mass_scale", "object_friction_scale", "command_bias_seed"):
+            if (value := getattr(args, name, None)) is not None:
+                native += ["--" + name, str(value)]
         with patch.object(sys, "argv", native):
             module = runpy.run_module("blinkmimic.evaluate", run_name="__main__")
     env = module["env"]
@@ -197,6 +200,7 @@ def run(args):
         strict_mt_passed=sum(row["strict_mt_pass"] for row in result),
         hold_1s_passed=sum(row["hold_1s_pass"] for row in result), hold_steps=HOLD_STEPS,
         hold_seconds=HOLD_STEPS * CONTROL_DT, object_early_fail_m=EARLY_FAIL_M,
+        **({"evaluation_dr": strict["evaluation_dr"]} if "evaluation_dr" in strict else {}),
         final_pos_cm_mean=float(np.mean([row["final_pos_cm"] for row in result])),
         final_z_lag_cm_mean=float(np.mean([row["final_z_lag_cm"] for row in result])),
         hold_1s_final_pos_cm_mean=float(np.mean([row["hold_1s_final_pos_cm"] for row in result])),
@@ -213,6 +217,9 @@ def main():
     parser.add_argument("--human_command_dir", type=Path)
     parser.add_argument("--eval_init_human_command", action="store_true")
     parser.add_argument("--live_policy", action="store_true")
+    parser.add_argument("--object_mass_scale", type=float)
+    parser.add_argument("--object_friction_scale", type=float)
+    parser.add_argument("--command_bias_seed", type=int)
     parser.add_argument("--nominal_from_hold50", action="store_true",
                         help="verify unextended inputs against the checkpoint's extended training command prefix")
     args = parser.parse_args()

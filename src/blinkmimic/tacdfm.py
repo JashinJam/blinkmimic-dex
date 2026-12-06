@@ -11,15 +11,19 @@ PAD_COUNT = 11
 PAD_WIDTH = 7
 PAD_DIM = PAD_COUNT * PAD_WIDTH
 FORCE_SCALE_N = 2.
+MAX_PAD_FORCE_N = 30.
+TOUCH_WINDOW = 10
 RECON_DIM = 19
 
 
 class PadContext(nn.Module):
-    def __init__(self, hidden, latent):
+    def __init__(self, hidden, latent, finite_window=False):
         super().__init__()
         self.pad_id = nn.Embedding(PAD_COUNT, 4)
         self.pad_mlp = nn.Sequential(nn.Linear(PAD_WIDTH + 4, 32), nn.SiLU(), nn.Linear(32, 8), nn.SiLU())
-        self.gru = nn.GRUCell(PAD_COUNT * 8, hidden)
+        self.finite_window = finite_window
+        self.gru = (nn.GRU(PAD_COUNT * 8, hidden, batch_first=True) if finite_window
+                    else nn.GRUCell(PAD_COUNT * 8, hidden))
         self.to_z = nn.Linear(hidden, latent)
 
     def spatial(self, tactile):
@@ -27,8 +31,36 @@ class PadContext(nn.Module):
         identity = self.pad_id.weight.expand(*pads.shape[:-1], -1)
         return self.pad_mlp(torch.cat((pads, identity), -1)).flatten(-2)
 
+    def _window_latent(self, history, valid):
+        # Replay and collection right-align the available frames. Rotate them to the front
+        # so the zero initial state reaches the first actual sample without processing padding.
+        count = valid.sum(-1)
+        steps = torch.arange(TOUCH_WINDOW, device=history.device)
+        indices = (steps[None] + TOUCH_WINDOW - count[:, None]) % TOUCH_WINDOW
+        packed = history.gather(1, indices[..., None].expand_as(history))
+        output, _ = self.gru(packed)
+        hidden = output[torch.arange(len(output), device=history.device), (count - 1).clamp_min(0)]
+        return self.to_z(torch.where(count[:, None] > 0, hidden, 0.)).tanh()
+
+    def forward(self, tactile, valid=None):
+        if valid is None:
+            valid = torch.ones_like(tactile[..., 0], dtype=torch.bool)
+        return self.warm_start(tactile, valid)[1]
+
     def step(self, tactile, hidden=None, reset=None):
         encoded = self.spatial(tactile)
+        if self.finite_window:
+            if hidden is None:
+                history = encoded.new_zeros((len(encoded), TOUCH_WINDOW, encoded.shape[-1]))
+                valid = torch.zeros_like(history[..., 0], dtype=torch.bool)
+            else:
+                history, valid = hidden
+            if reset is not None:
+                history = torch.where(reset[:, None, None], 0., history)
+                valid = valid & ~reset[:, None]
+            history = torch.cat((history[:, 1:], encoded[:, None]), dim=1)
+            valid = torch.cat((valid[:, 1:], torch.ones_like(valid[:, :1])), dim=1)
+            return (history, valid), self._window_latent(history, valid)
         if hidden is None:
             hidden = encoded.new_zeros(encoded.shape[0], self.gru.hidden_size)
         elif reset is not None:
@@ -38,6 +70,9 @@ class PadContext(nn.Module):
 
     def warm_start(self, history, valid):
         encoded = self.spatial(history)
+        if self.finite_window:
+            encoded = torch.where(valid[..., None], encoded, 0.)
+            return (encoded, valid), self._window_latent(encoded, valid)
         h = encoded.new_zeros(encoded.shape[0], self.gru.hidden_size)
         for i in range(encoded.shape[1]):
             updated = self.gru(encoded[:, i], h)
@@ -81,7 +116,7 @@ def reconstruction_errors(prediction, target):
                         delta[..., 16:19].abs().mean(-1)), -1)
 
 
-def tactile_loss(prediction, target, valid):
+def tactile_loss(prediction, target, valid, *, force_distribution=False):
     """Apply the replay window mask to all channels and the pad mask to signals."""
     pred = prediction.unflatten(-1, (PAD_COUNT, PAD_WIDTH))
     target = target.unflatten(-1, (PAD_COUNT, PAD_WIDTH))
@@ -99,6 +134,13 @@ def tactile_loss(prediction, target, valid):
         tp = (predicted & contacted).sum()
         fp = (predicted & ~contacted).sum()
         fn = (~predicted & contacted).sum()
-        force_error = (pred[..., 1:4].sinh() - target[..., 1:4].sinh()).abs().mean(-1) * FORCE_SCALE_N
-        force_sum = torch.where(contacted, force_error, 0.).sum()
-    return loss, torch.stack((tp, fp, fn, force_sum, positives)).detach()
+        pred_force, real_force = pred[..., 1:4], target[..., 1:4]
+        component_error = (pred_force.sinh() - real_force.sinh()).abs() * FORCE_SCALE_N
+        force_sum = torch.where(contacted, component_error.mean(-1), 0.).sum()
+        stats = (tp, fp, fn, force_sum, positives)
+        if force_distribution:
+            asinh_error = (pred_force - real_force).abs().mean(-1)
+            asinh_sum = torch.where(contacted, asinh_error, 0.).sum()
+            errors = torch.where(contacted[..., None], component_error, torch.nan).flatten()
+            return loss, torch.stack((*stats, asinh_sum)), errors
+    return loss, torch.stack(stats)

@@ -14,7 +14,7 @@ def assert_frame_indices(frames: torch.Tensor, frame_count: int, source: str) ->
 
 def fields(num_j: int, xi_dim: int, obs_dim: int | None = None, obs_state_dim: int | None = None,
            object_state_dim: int = 0, tactile_dim: int = 0, action_dim: int | None = None,
-           track_failures: bool = False, tactile_properties: bool = False) -> dict:
+           track_failures: bool = False, tactile_properties: bool = False, command_dr: bool = False) -> dict:
     action_dim = num_j if action_dim is None else action_dim
     out = {
         "s": (state_dim(num_j), torch.float32),
@@ -40,6 +40,8 @@ def fields(num_j: int, xi_dim: int, obs_dim: int | None = None, obs_state_dim: i
         out["tactile1"] = (tactile_dim, torch.float32)
     if tactile_properties:
         out["tactile_properties"] = (4, torch.float32)
+    if command_dr:
+        out["command_bias"] = (3 + num_j, torch.float32)
     if track_failures:
         out["failure"] = ((), torch.bool)
     return out
@@ -49,10 +51,10 @@ class ReplayBuffer:
     def __init__(self, T: int, N: int, device: str, num_j: int, xi_dim: int, obs_dim: int | None = None,
                  obs_state_dim: int | None = None, object_state_dim: int = 0, tactile_dim: int = 0,
                  action_dim: int | None = None, track_failures: bool = False,
-                 tactile_properties: bool = False):  # fmt: skip
+                 tactile_properties: bool = False, command_dr: bool = False):  # fmt: skip
         self.T, self.N, self.device = T, N, device
         self.fields = fields(num_j, xi_dim, obs_dim, obs_state_dim, object_state_dim, tactile_dim, action_dim,
-                             track_failures, tactile_properties)
+                             track_failures, tactile_properties, command_dr)
         self.data = {}
         for k, (shape, dt) in self.fields.items():
             shp = (T, N) + ((shape,) if isinstance(shape, int) else shape)
@@ -133,6 +135,8 @@ class ReplayBuffer:
             keys += ("object_s", "object_s1")
         if "tactile" in self.data:
             keys += ("tactile", "tactile1")
+        if "command_bias" in self.data:
+            keys += ("command_bias",)
         out = {key: self.data[key][rows, e] for key in keys}
         # transition j is valid if the state stayed continuous (no episode end, no push) after 0..j-1
         d = out["cut"].float()
@@ -165,6 +169,8 @@ class ReplayBuffer:
             keys += ("tactile",)
         if "tactile_properties" in self.data:
             keys += ("tactile_properties",)
+        if "command_bias" in self.data:
+            keys += ("command_bias",)
         start = {k: self.data[k][row, env] for k in keys + (("obs_state",) if stateful else ())}
         hist_keys = ("s", "a_prev", "xi", "f")
         hist_d = {k: self.data[k][hrows, henv] for k in hist_keys + (("o",) if recorded_obs else ())}
@@ -173,5 +179,8 @@ class ReplayBuffer:
         if "tactile" in self.data:
             hist_d["tactile"] = self.data["tactile"][hrows, henv]
         if "tactile_properties" in self.data:
-            hist_d["tactile_valid"] = offsets[None, :] <= torch.minimum(ep_step, age)[:, None]
+            valid = offsets[None, :] <= torch.minimum(ep_step, age)[:, None]
+            hist_d["tactile_valid"] = valid
+            if "command_bias" in self.data:
+                hist_d["tactile"] = torch.where(valid[..., None], hist_d["tactile"], 0.)
         return start, hist_d

@@ -71,10 +71,10 @@ def wrist_target(start, reference, residual, dt, use_reference_velocity=None):
     return target_p, target_R, v, w
 
 
-def wrist_step_target(motion, state, f, f1, executed, previous, dt, anchor=None):
+def wrist_step_target(motion, state, f, f1, executed, previous, dt, anchor=None, *, bias=None):
     """Use the current command for O1 and the original O2 reference interval otherwise."""
     wrist = executed[..., :WRIST_DIM]
     if motion.human_commands is not None:
-        return wrist_target(state, motion.command_root(f, anchor), wrist, dt), None
+        return wrist_target(state, motion.command_root(f, anchor, bias=bias), wrist, dt), None
     legacy = fixed_wrist(wrist, previous[..., :WRIST_DIM])
     return wrist_target(state, motion.ref_state(f1)[:4], wrist, dt, legacy), legacy

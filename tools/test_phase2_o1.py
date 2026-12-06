@@ -39,7 +39,7 @@ def trainer_functions(namespace):
     # The CLI runs training at import time. Exercise just its actual transition
     # and feature functions against small real simulator and model instances.
     file = Path(__file__).resolve().parents[1]/"src/blinkmimic/train.py"
-    names = {"_imag_action","_model_step","_imag_step","_pd_target","_wm_norm_data"}
+    names = {"_imag_action","_model_step","_imag_step","_actor_goal","_pd_target","_wm_norm_data","_reward_term"}
     defs = [node for node in ast.parse(file.read_text()).body
             if isinstance(node, ast.FunctionDef) and node.name in names]
     assert len(defs) == len(names)
