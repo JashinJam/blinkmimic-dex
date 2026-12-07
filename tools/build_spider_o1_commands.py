@@ -257,11 +257,11 @@ def scan_and_build_hold(frozen, root):
     (root/"o1_command_report.md").write_text("\n".join(report)+"\n")
 
 
-def sample(source: dict, out: Path, hand: FoldedHand, release, causal_filter="none", alpha=.45):
+def sample(source: dict, out: Path, hand: FoldedHand, release, causal_filter="none", alpha=.45, release_root=FULL_ROOT):
     clip = source["clip"]
     ik, scene, mano = (canonical_file(source[key]) for key in ("kinematic_npz_path","source_scene","mano_path"))
-    require(all(path.is_relative_to(FULL_ROOT) for path in (ik, scene, mano)), "not_a_verified_SPIDER_release")
-    source_row = release[str(ik.parent.relative_to(FULL_ROOT))]
+    require(all(path.is_relative_to(release_root) for path in (ik, scene, mano)), "not_a_verified_SPIDER_release")
+    source_row = release[str(ik.parent.relative_to(release_root))]
     require(source_row["ref_dt"] == 1 / KINEMATIC_HZ, f"unexpected_release_reference_dt:{ik}")
     motion = Path(source["motion_path"])
     require(sha256(motion) == source["motion_sha256"], f"teacher_hash_mismatch:{clip}")

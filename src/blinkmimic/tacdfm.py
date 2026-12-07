@@ -14,6 +14,10 @@ FORCE_SCALE_N = 2.
 MAX_PAD_FORCE_N = 30.
 TOUCH_WINDOW = 10
 RECON_DIM = 19
+KINEMATIC_RECON_DIM = 15
+SCALE_LATENT_DIM = 64
+SCALE_MODALITY_DROPOUT = .15
+WRIST_HISTORY_DIM = 9
 
 
 class PadContext(nn.Module):
@@ -94,11 +98,29 @@ def contacted_history(history, valid):
     return (flags & valid[..., None]).any(dim=(1, 2))
 
 
-def reconstruction_target(state, obj, log_properties):
+def modality_dropout_mask(context, *, generator=None):
+    """Draw one mask per imagined trajectory, shared by all its actor steps."""
+    return torch.rand((context.shape[0], 1), device=context.device, generator=generator) < SCALE_MODALITY_DROPOUT
+
+
+def reconstruction_proprio(obs, wrist_p=None, wrist_R=None):
+    """Add measured wrist motion in current wrist axes, without world pose or teacher signals."""
+    if wrist_p is None:
+        return obs.flatten(-2)
+    axes = wrist_R[:, -1:].transpose(-1, -2)
+    translation = mv3(axes, wrist_p - wrist_p[:, -1:]) / .1
+    rotation = mat_to_6d(mm3(axes, wrist_R))
+    return torch.cat((obs, translation, rotation), -1).flatten(-2)
+
+
+def reconstruction_target(state, obj, log_properties=None):
+    pose = (obj[..., :3], mat_to_6d(so3_exp(obj[..., 3:6])))
+    if log_properties is None:
+        return torch.cat((*pose, obj[..., 6:12]), -1)
     axes = state[1].transpose(-1, -2)
     linear = obj[..., 6:9] + mv3(axes, state[2])
     angular = obj[..., 9:12] + mv3(axes, state[3])
-    return torch.cat((obj[..., :3], mat_to_6d(so3_exp(obj[..., 3:6])), linear, angular, log_properties), -1)
+    return torch.cat((*pose, linear, angular, log_properties), -1)
 
 
 def reconstruction_errors(prediction, target):
@@ -111,9 +133,11 @@ def reconstruction_errors(prediction, target):
     delta = prediction - target
     err = mm3(rotation(prediction).transpose(-1, -2), rotation(target))
     angle = torch.rad2deg(torch.acos(((err.diagonal(dim1=-2, dim2=-1).sum(-1)-1)*.5).clamp(-1, 1)))
-    return torch.stack((delta[..., :3].norm(dim=-1)*100, angle, delta[..., 9:12].norm(dim=-1),
-                        delta[..., 12:15].norm(dim=-1), delta[..., 15].expm1().abs()*100,
-                        delta[..., 16:19].abs().mean(-1)), -1)
+    errors = (delta[..., :3].norm(dim=-1)*100, angle, delta[..., 9:12].norm(dim=-1),
+              delta[..., 12:15].norm(dim=-1))
+    if delta.shape[-1] == RECON_DIM:
+        errors += (delta[..., 15].expm1().abs()*100, delta[..., 16:19].abs().mean(-1))
+    return torch.stack(errors, -1)
 
 
 def tactile_loss(prediction, target, valid, *, force_distribution=False):

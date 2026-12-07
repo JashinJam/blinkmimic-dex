@@ -67,7 +67,7 @@ def load_aligned_motions(files, robot, kin, device, mode):
 
 
 @torch.no_grad()
-def replay(env, kin, qpos, ctrl, max_frames, mode):
+def replay(env, kin, qpos, ctrl, max_frames, mode, *, stability_only=False):
     motion, device = env.motion, qpos.device
     count = len(motion.names)
     ids = torch.arange(count, device=device)
@@ -85,10 +85,15 @@ def replay(env, kin, qpos, ctrl, max_frames, mode):
     )}
     nonfinite = torch.zeros_like(ids, dtype=torch.bool)
     just_finished = nonfinite.clone()
+    peak_object_speed = torch.zeros(count, device=device)
+    peak_object_step = torch.zeros(count, device=device)
+    previous_object = None
     traj = {name: [] for name in (
         "root_p", "root_quat", "q", "f", "alive", "object_q", "object_pos_error", "object_rot_error",
     )}
     free_q = torch.stack([obj.indexing.free_joint_q_adr for obj in env.objects]).to(device)
+    free_v = (torch.stack([obj.indexing.free_joint_v_adr for obj in env.objects]).to(device)
+              if stability_only else None)
     previous_state = env.state()
     previous_p, previous_q = previous_state[0], previous_state[4]
     previous_dp, previous_dq = torch.zeros_like(previous_p), torch.zeros_like(previous_q)
@@ -102,6 +107,17 @@ def replay(env, kin, qpos, ctrl, max_frames, mode):
         p, rotation, _, _, q, _ = state
         object_q = env.sim.data.qpos[ids[:, None], free_q[env.active_object_index]]
         object_pos = object_q[:, :3] - env.scene.env_origins
+        if stability_only:
+            object_velocity = env.sim.data.qvel[ids[:, None], free_v[env.active_object_index]]
+            nonfinite |= observed & ~(torch.isfinite(env.sim.data.qacc).all(-1)
+                                     & torch.isfinite(env.sim.data.qvel).all(-1)
+                                     & torch.isfinite(env.sim.data.qpos).all(-1))
+            speed = object_velocity[:, :3].norm(dim=-1)
+            peak_object_speed = torch.maximum(peak_object_speed, torch.where(observed, speed, 0.))
+            if previous_object is not None:
+                jump = (object_pos - previous_object).norm(dim=-1)
+                peak_object_step = torch.maximum(peak_object_step, torch.where(observed, jump, 0.))
+            previous_object = object_pos
         err = (object_pos - motion.object_p[f]).norm(dim=-1)
         ref_quat = mat_to_quat(motion.object_R[f])
         err_rot = 2.0 * torch.acos((object_q[:, 3:] * ref_quat).sum(-1).abs().clamp(0, 1))
@@ -138,7 +154,12 @@ def replay(env, kin, qpos, ctrl, max_frames, mode):
             logits.zero_()
             desired.zero_()
             clipped.zero_()
-        out = env.step(logits)
+        if stability_only:
+            out = env.step_core(logits)
+            env.failed_eval |= active & out["term"]
+            env.done_eval |= env.f >= end
+        else:
+            out = env.step(logits)
         actual = out["a"]
         error = (actual[:, WRIST_DIM:] - desired).abs().amax(-1)
         error = torch.maximum(error, actual[:, :WRIST_DIM].abs().amax(-1))
@@ -164,6 +185,10 @@ def replay(env, kin, qpos, ctrl, max_frames, mode):
     results["early_fail_step"] = early_step
     results["tracking_failed"] = env.failed_eval
     results["full_replay"] = (steps == possible_steps) & ~nonfinite & (valid_frames > 0)
+    if stability_only:
+        results["nonfinite_native"] = nonfinite
+        results["peak_object_speed_mps"] = peak_object_speed
+        results["peak_object_displacement_per_step_m"] = peak_object_step
     if not bool(torch.all(results["ctrl_applied_error_rad"] <= 1e-6)):
         raise RuntimeError(f"native applied action deviates from requested residual: {results['ctrl_applied_error_rad'].tolist()}")
     obj_ok = ((results["object_pos_m"] <= .03) & (results["object_rot_deg"] <= 30.)

@@ -17,6 +17,8 @@ parser.add_argument("--robot", type=str, default="g1", help="robot package under
 parser.add_argument("--device", choices=["cuda:0", "cpu"], default="cuda:0",
                     help="use CPU for a short functional smoke test when no GPU is available")
 parser.add_argument("--num_envs", type=int, default=4096)
+parser.add_argument("--objects_per_shard", type=int, default=0,
+                    help="use a single-device training pool with at most this many assets per scene (1–28)")
 parser.add_argument("--iterations", type=int, default=320_000)
 parser.add_argument("--buffer_steps", type=int, default=1000)
 parser.add_argument("--utd", type=float, default=0.4, help="updates per vectorized simulator step")
@@ -187,9 +189,10 @@ parser.add_argument("--tactile_gru", action="store_true",
 parser.add_argument("--blind_actor", action="store_true", help="Phase 3 causal Actor without object-reference or object-state channels")
 parser.add_argument("--tacdfm", action="store_true", help="enable Phase 3 physical touch, streaming context and real-buffer reconstruction")
 parser.add_argument("--tacdfm_v2", action="store_true", help="use the 10-frame tactile encoder and expanded force head")
+parser.add_argument("--tacdfm_scale", action="store_true", help="use 64D balanced kinematic reconstruction and trajectory modality dropout")
 parser.add_argument("--dual_dr", action="store_true", help="randomize per-world object dynamics and the causal command")
 parser.add_argument("--tactile_hidden", type=int, default=128)
-parser.add_argument("--tactile_z_dim", type=int, default=32)
+parser.add_argument("--tactile_z_dim", type=int)
 parser.add_argument("--tactile_aux_weight", type=float, default=1.0)
 parser.add_argument("--object_rel_reward", type=float, default=0.0,
                     help="dense hand-object relative-position reward weight used only during training")
@@ -290,8 +293,16 @@ if args.dual_dr and (not (args.blind_actor and args.wm_object_state and args.dyn
                      or args.collect_graph or args.cuda_graph or args.reset_masked or args.eprobe_share
                      or args.eprobe_graph or args.eprobe_async):
     parser.error("--dual_dr requires the eager causal Sharpa configuration")
+if not 0 <= args.objects_per_shard <= 28 or (
+    args.objects_per_shard and not (args.dual_dr and args.object_mjcf_dir)
+):
+    parser.error("--objects_per_shard must be 1–28 for the multi-object causal DR configuration")
 if args.tacdfm_v2 and not (args.tacdfm and args.dual_dr and args.hist == 10):
     parser.error("--tacdfm_v2 requires --tacdfm --dual_dr and a 10-frame history")
+if args.tacdfm_scale and not (args.tacdfm_v2 and args.tactile_z_dim in (None, 64)):
+    parser.error("--tacdfm_scale requires --tacdfm_v2 and a 64D tactile latent")
+if args.tactile_z_dim is None:
+    args.tactile_z_dim = 64 if args.tacdfm_scale else 32
 if args.tacdfm:
     if not (args.blind_actor and args.wm_object_state and args.dynamic_object and args.wrist_residual and args.robot == "sharpa"):
         parser.error("--tacdfm requires the blind Sharpa Actor and a privileged rigid-object world model")
@@ -319,6 +330,7 @@ from blinkmimic.env import (
 from blinkmimic.kinematics import Kinematics
 from blinkmimic.mdp import MDP, RewardCfg, flashdex_object_error_features, flashdex_object_features, inv_dim, unflatten_state
 from blinkmimic.motion import CONTROL_DT, MotionLib
+from blinkmimic.sharding import ShardedTrackingSim, training_shard_layout
 import blinkmimic.networks as networks
 import blinkmimic.rotations as rotations
 from blinkmimic.networks import Critic, Policy, TacReconstruction, WorldModel, check_pruned, policy_kwargs
@@ -328,7 +340,10 @@ from blinkmimic.object_sdf import HAND_OBJECT_DIM, ObjectSDF
 from blinkmimic.mdp import flatten_state
 from blinkmimic.robot import get_robot
 from blinkmimic.sensing import ObsPipeline
-from blinkmimic.tacdfm import PAD_DIM, contacted_history, reconstruction_target, tactile_loss
+from blinkmimic.tacdfm import (
+    PAD_DIM, WRIST_HISTORY_DIM, contacted_history, modality_dropout_mask, reconstruction_proprio,
+    reconstruction_target, tactile_loss,
+)
 from blinkmimic.training_context import (
     StageTimings, finger_pd_target, imagined_action, normalized_model_error, object_error_floor, open_training_log, rollout_horizon,
     scene_context_table,
@@ -365,6 +380,8 @@ if args.human_command_dir:
     args.human_command_sha256 = motion.human_commands.sha256
 object_mjcfs = resolve_object_mjcfs(args.object_mjcf_dir, motion.clip_object_ids, args.dynamic_object)
 context_mjcfs = resolve_context_mjcfs(args.context_manifest, motion.names)
+args.training_shards = (training_shard_layout(object_mjcfs, args.objects_per_shard, args.num_envs)
+                        if args.objects_per_shard else None)
 object_enabled = args.object_mjcf is not None or object_mjcfs is not None
 frame_scene_ctx, args.scene_context_mapping = None, None
 frame_object_ids, sdf = None, None
@@ -440,7 +457,9 @@ if args.wrist_residual and args.critic_warmup_iters:
 critic = Critic(CRITIC_IN, hidden=widths(args.critic_hidden)).to(dev)
 critic_target = copy.deepcopy(critic).requires_grad_(False)
 with torch.random.fork_rng(devices=[], enabled=args.tacdfm):
-    reconstruction = TacReconstruction(mdp.obs_dim * Hh, args.tactile_z_dim).to(dev) if args.tacdfm else None
+    rec_proprio = mdp.obs_dim + (WRIST_HISTORY_DIM if args.tacdfm_scale else 0)
+    reconstruction = (TacReconstruction(rec_proprio * Hh, args.tactile_z_dim, kinematics_only=args.tacdfm_scale).to(dev)
+                      if args.tacdfm else None)
 policy_params = list(pi.parameters())
 if reconstruction is not None:
     policy_params.extend(reconstruction.parameters())
@@ -494,7 +513,7 @@ if args.resume:
     ck = torch.load(args.resume, map_location=dev, weights_only=False)
     assert "opt_pi" in ck, f"--resume {args.resume}: no optimizer state (use last.pt)"
     if any(getattr(args, key) != ck["args"].get(key, False)
-           for key in ("blind_actor", "tacdfm", "tacdfm_v2", "dual_dr")):
+           for key in ("blind_actor", "tacdfm", "tacdfm_v2", "tacdfm_scale", "dual_dr")):
         raise ValueError("--resume requires the same Phase 3 Actor architecture")
     if robot.kinematic_root and ck["args"].get("reference_layout") != args.reference_layout:
         raise ValueError("--resume requires the causal 3D wrist reference layout")
@@ -506,6 +525,8 @@ if args.resume:
         raise ValueError("--resume requires a checkpoint trained with next-wrist object increments")
     if ck["args"].get("scene_context_mapping") != args.scene_context_mapping:
         raise ValueError("--resume requires the checkpoint's training scene context mapping")
+    if ck["args"].get("training_shards") != args.training_shards:
+        raise ValueError("--resume requires the same training shard layout")
     if ck["args"].get("human_command_sha256") != getattr(args, "human_command_sha256", None):
         raise ValueError("--resume requires the checkpoint's exact human command cache")
     if (ck["args"].get("wrist_translation_limit", WRIST_TRANSLATION),
@@ -850,6 +871,7 @@ def policy_update(update_actor=True, horizon=None):
             o_hist = mdp.obs(unflatten_state(h["s"]), h["a_prev"], h["xi"], h["f"])
         o_hist = mdp.add_noise(o_hist)
     context = None
+    modality_mask = None
     aux_loss = torch.zeros((), device=dev)
     if args.tactile_gru:
         context, aux_pred = pi.encode_context(torch.cat((o_hist, h["tactile"]), -1))
@@ -859,9 +881,13 @@ def policy_update(update_actor=True, horizon=None):
         touch_history, valid = h["tactile"], h["tactile_valid"]
         hidden, context = pi.tactile_encoder.warm_start(touch_history, valid)
         if update_actor:
-            target = reconstruction_target(S, O, s["tactile_properties"])
+            target = reconstruction_target(S, O, s.get("tactile_properties"))
             contacted = contacted_history(touch_history, valid)
-            aux_loss = reconstruction.loss(context, pi.obs_norm(o_hist).flatten(-2), target, contacted)
+            wrist_history = unflatten_state(h["s"])[:2] if args.tacdfm_scale else ()
+            proprio = reconstruction_proprio(pi.obs_norm(o_hist), *wrist_history)
+            aux_loss = reconstruction.loss(context, proprio, target, contacted)
+            if args.tacdfm_scale:
+                modality_mask = modality_dropout_mask(context)
         wm.zero_grad(set_to_none=True)
     if PI_OBJECT:
         hist_S = unflatten_state(h["s"])
@@ -877,13 +903,14 @@ def policy_update(update_actor=True, horizon=None):
     for _ in range(horizon):
         f0 = f
         Aps.append(a_prev)
+        actor_context = context.masked_fill(modality_mask, 0.) if modality_mask is not None else context
         if pipe.stateful:
             S, O, a_prev, o_hist, f, g, st, object_hist, logits = imag_step_sensed(
-                S, O, o_hist, a_prev, f, xi, xi_n, g, st, context, object_hist
+                S, O, o_hist, a_prev, f, xi, xi_n, g, st, actor_context, object_hist
             )
         else:
             S, O, a_prev, o_hist, f, g, object_hist, logits = imag_step(
-                S, O, o_hist, a_prev, f, xi, xi_n, g, context, object_hist, bias
+                S, O, o_hist, a_prev, f, xi, xi_n, g, actor_context, object_hist, bias
             )
         if args.tacdfm:
             with torch.no_grad():
@@ -1001,17 +1028,20 @@ if args.compile_more:
     motion.goal = torch.compile(motion.goal)
 if object_enabled and (args.collect_graph or args.reset_masked):
     raise ValueError("object MJCFs currently require eager collection and eager resets")
-env = TrackingSim(sim_cfg, args.num_envs, robot, motion, mdp, dev, gamma=args.gamma, fail_reset=args.fail_reset,
-                  bin_fix=args.bin_fix, object_mjcf=args.object_mjcf, dynamic_object=args.dynamic_object,
-                  object_mjcfs=object_mjcfs, allow_nonfinite_reset=args.nonfinite_reset,
-                  task_object_fail_m=args.task_object_fail_m,
-                  task_object_fail_grace_steps=args.task_object_fail_grace_steps,
-                  object_ref_velocity=args.object_ref_velocity,
-                  action_mode=args.action_mode,
-                  residual_scale=args.action_residual_scale,
-                  residual_clip=args.action_residual_clip,
-                  residual_ema=args.action_residual_ema, context_mjcfs=context_mjcfs,
-                  physical_tactile=args.tacdfm, tactile_v2=args.tacdfm_v2, dual_dr=args.dual_dr, dr_seed=args.seed)
+sim_options = dict(gamma=args.gamma, fail_reset=args.fail_reset, bin_fix=args.bin_fix,
+                   object_mjcf=args.object_mjcf, dynamic_object=args.dynamic_object,
+                   object_mjcfs=object_mjcfs, allow_nonfinite_reset=args.nonfinite_reset,
+                   task_object_fail_m=args.task_object_fail_m,
+                   task_object_fail_grace_steps=args.task_object_fail_grace_steps,
+                   object_ref_velocity=args.object_ref_velocity, action_mode=args.action_mode,
+                   residual_scale=args.action_residual_scale, residual_clip=args.action_residual_clip,
+                   residual_ema=args.action_residual_ema, context_mjcfs=context_mjcfs,
+                   physical_tactile=args.tacdfm, tactile_v2=args.tacdfm_v2, dual_dr=args.dual_dr, dr_seed=args.seed,
+                   tactile_mass_targets=not args.tacdfm_scale)
+if args.training_shards:
+    env = ShardedTrackingSim(args.training_shards, robot, motion, mdp, dev, **sim_options)
+else:
+    env = TrackingSim(sim_cfg, args.num_envs, robot, motion, mdp, dev, **sim_options)
 if args.action_mode == "dex_residual":
     print(f"action_mode=dex_residual | action_dim={mdp.action_dim} | scale={args.action_residual_scale} clip={args.action_residual_clip} rad "
           f"ema={args.action_residual_ema} | wrist envelope={args.wrist_translation_limit} m/{args.wrist_rotation_limit} rad | target = command + residual", flush=True)
@@ -1021,7 +1051,8 @@ if INIT_BINS is not None:  # --resume: the checkpoint's reset-sampler statistics
 buffer = ReplayBuffer(args.buffer_steps, args.num_envs, dev, J, layout.dim,
                       mdp.obs_dim if pipe.stateful or args.blind_actor else None, pipe.state_dim if pipe.stateful else None,
                       OBJECT_STATE_DIM, TACTILE_OBS_DIM, action_dim=mdp.action_dim,
-                      track_failures=bool(args.wm_failure_frac), tactile_properties=args.tacdfm, command_dr=args.dual_dr)  # fmt: skip
+                      track_failures=bool(args.wm_failure_frac), tactile_properties=args.tacdfm and not args.tacdfm_scale,
+                      command_dr=args.dual_dr)  # fmt: skip
 obs_hist = torch.zeros(args.num_envs, Hh, mdp.obs_dim, device=dev)
 tactile_hist = torch.zeros(args.num_envs, Hh, TACTILE_DIM, device=dev) if args.tactile_gru else None
 tactile_hidden_state = None

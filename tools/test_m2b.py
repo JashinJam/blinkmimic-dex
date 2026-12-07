@@ -50,6 +50,7 @@ class M2bTest(unittest.TestCase):
         sim.fail_reset = 0.
         sim.focus_static = False
         sim.focus_q = None
+        sim._world_asset = None
         sim.device = "cpu"
         with patch("torch.multinomial", return_value=torch.arange(3)) as multinomial:
             sim.sample_frames(3)

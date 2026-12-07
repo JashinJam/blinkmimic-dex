@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import argparse
 import csv
+import gc
 from dataclasses import replace
-import hashlib
 import json
 from pathlib import Path
 import runpy
+from shutil import copyfile
 import sys
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -17,40 +18,13 @@ import numpy as np
 import torch
 
 from blinkmimic.env import TrackingSim
+from blinkmimic.evaluation_aggregation import checkpoint_for_nominal_commands, merge_evaluations, merge_traces
 from blinkmimic.motion import CONTROL_DT
 
 
 HOLD_STEPS = 50
 EARLY_FAIL_M = .20
 HOLD_ERROR_M = .05
-
-
-def checkpoint_for_nominal_commands(checkpoint, evaluation_commands):
-    """Verify the training cache and its nominal prefix before loading the Actor."""
-    saved = checkpoint["args"]
-    training_commands = Path(saved["human_command_dir"])
-    if training_commands.name != "commands_train_hold50":
-        raise ValueError("nominal prefix verification requires a train-only hold50 checkpoint")
-    hashes = dict(saved["human_command_sha256"])
-    for nominal_path in sorted(Path(evaluation_commands).glob("*.npz")):
-        name = nominal_path.stem
-        if name not in hashes:
-            continue
-        training_path = training_commands / nominal_path.name
-        if hashlib.sha256(training_path.read_bytes()).hexdigest() != hashes[name]:
-            raise ValueError(f"{name}: hold training command hash differs from the checkpoint")
-        with np.load(training_path, allow_pickle=False) as train, np.load(nominal_path, allow_pickle=False) as nominal:
-            n = len(nominal["control_tick"])
-            if (len(train["control_tick"]) != n + HOLD_STEPS or int(train["nominal_control_frames"]) != n
-                    or int(train["hold_frames"]) != HOLD_STEPS or int(nominal["hold_frames"]) != 0):
-                raise ValueError(f"{name}: invalid original and extended command lengths")
-            for field in ("command_root_pos", "command_root_quat_wxyz", "command_q_geo",
-                          "human_source_frame", "control_tick"):
-                expected, actual = train[field][:n], nominal[field]
-                if expected.dtype != actual.dtype or expected.shape != actual.shape or expected.tobytes() != actual.tobytes():
-                    raise ValueError(f"{name}: nominal {field} differs from the checkpoint's training prefix")
-        hashes[name] = hashlib.sha256(nominal_path.read_bytes()).hexdigest()
-    return dict(checkpoint, args=dict(saved, human_command_sha256=hashes))
 
 
 def extend_motion(motion, steps):
@@ -121,7 +95,7 @@ def run(args):
     if args.nominal_from_hold50:
         ck = checkpoint_for_nominal_commands(ck, args.human_command_dir)
     with TemporaryDirectory(prefix="blinkmimic-hold-") as tmp:
-        native = ["blinkmimic.evaluate", "--robot", "sharpa", "--run_dir", tmp,
+        native = ["blinkmimic.evaluate", "--prepare_only", "--eval_asset_limit", str(args.eval_asset_limit), "--robot", "sharpa", "--run_dir", tmp,
                   "--motion_dir", str(args.motion_dir), "--object_mjcf_dir", str(args.object_mjcf_dir),
                   "--context_manifest", str(args.context_manifest), "--dynamic_object", "--object_ref_velocity",
                   "--action_mode", "dex_residual", "--wrist_residual", "--action_residual_ema", ".4",
@@ -139,7 +113,48 @@ def run(args):
                 native += ["--" + name, str(value)]
         with patch.object(sys, "argv", native):
             module = runpy.run_module("blinkmimic.evaluate", run_name="__main__")
-    env = module["env"]
+        result, strict_results, strict_stats, traces = [], [], [], []
+        for i, subset in enumerate(module["motion_shards"]):
+            env = module["make_evaluation_env"](subset)
+            path = Path(tmp) / f"{i}.npz"
+            rows, strict, stats = measure_shard(env, module["evaluate"], ck, path)
+            result.extend(rows)
+            strict_results.append(strict)
+            strict_stats.append(stats)
+            traces.append(path)
+            del env
+            gc.collect()
+            torch.cuda.empty_cache()
+        strict = strict_results[0] if len(traces) == 1 else merge_evaluations(strict_results, strict_stats)
+        args.output.mkdir(parents=True, exist_ok=False)
+        trace = args.output / "object_trace.npz"
+        if len(traces) == 1:
+            copyfile(traces[0], trace)
+        else:
+            merge_traces(traces, trace, starts=None, lengths="nominal_frames", frames="frames",
+                         time_fields=("pos", "vz", "contact"), clip_fields=("ref_final_pos",), hold=HOLD_STEPS)
+    result.sort(key=lambda row: row["clip"])
+    with (args.output / "per_clip.csv").open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(result[0]))
+        writer.writeheader()
+        writer.writerows(result)
+    summary = dict(
+        checkpoint=str(args.ckpt), iteration=ck["iteration"], policy=strict["policy_weights"],
+        init_pose="q_geo" if args.eval_init_human_command else "q_phys", n_clips=len(result),
+        strict_mt_passed=sum(row["strict_mt_pass"] for row in result),
+        hold_1s_passed=sum(row["hold_1s_pass"] for row in result), hold_steps=HOLD_STEPS,
+        hold_seconds=HOLD_STEPS * CONTROL_DT, object_early_fail_m=EARLY_FAIL_M,
+        **({"evaluation_dr": strict["evaluation_dr"]} if "evaluation_dr" in strict else {}),
+        final_pos_cm_mean=float(np.mean([row["final_pos_cm"] for row in result])),
+        final_z_lag_cm_mean=float(np.mean([row["final_z_lag_cm"] for row in result])),
+        hold_1s_final_pos_cm_mean=float(np.mean([row["hold_1s_final_pos_cm"] for row in result])),
+    )
+    (args.output / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n")
+    (args.output / "native_strict.json").write_text(json.dumps(strict, indent=2, allow_nan=False) + "\n")
+    print(json.dumps(summary, indent=2))
+
+
+def measure_shard(env, evaluate, ck, trace):
     if not ck["args"].get("causal_goal"):
         raise ValueError("hold replay requires a checkpoint using causal goal history")
     model = env.sim.mj_model
@@ -153,8 +168,8 @@ def run(args):
             and collision_geoms and (model.geom_condim[collision_geoms] == 4).all()):
         raise ValueError("hold replay requires deterministic, unassisted condim=4 physical evaluation")
 
-    evaluate = module["evaluate"]
-    strict = evaluate(env, ck)
+    stats = {}
+    strict = evaluate(env, ck, shard_stats=stats)
     motion = env.motion
     lengths = motion.clip_len.tolist()
     reference = motion.object_p[motion.clip_end].cpu().numpy()
@@ -187,28 +202,9 @@ def run(args):
                            hold_steps=HOLD_STEPS, **values))
     if sum(row["strict_mt_pass"] for row in result) != len(result) - strict["n_task_failed"]:
         raise AssertionError("strict MT denominator mismatch")
-    args.output.mkdir(parents=True, exist_ok=False)
-    with (args.output / "per_clip.csv").open("w", newline="") as stream:
-        writer = csv.DictWriter(stream, fieldnames=list(result[0]))
-        writer.writeheader()
-        writer.writerows(result)
-    np.savez_compressed(args.output / "object_trace.npz", names=motion.names, frames=frame, pos=pos, vz=vz,
+    np.savez_compressed(trace, names=motion.names, frames=frame, pos=pos, vz=vz,
                         contact=contact, ref_final_pos=reference, nominal_frames=lengths)
-    summary = dict(
-        checkpoint=str(args.ckpt), iteration=ck["iteration"], policy=strict["policy_weights"],
-        init_pose="q_geo" if args.eval_init_human_command else "q_phys", n_clips=len(result),
-        strict_mt_passed=sum(row["strict_mt_pass"] for row in result),
-        hold_1s_passed=sum(row["hold_1s_pass"] for row in result), hold_steps=HOLD_STEPS,
-        hold_seconds=HOLD_STEPS * CONTROL_DT, object_early_fail_m=EARLY_FAIL_M,
-        **({"evaluation_dr": strict["evaluation_dr"]} if "evaluation_dr" in strict else {}),
-        final_pos_cm_mean=float(np.mean([row["final_pos_cm"] for row in result])),
-        final_z_lag_cm_mean=float(np.mean([row["final_z_lag_cm"] for row in result])),
-        hold_1s_final_pos_cm_mean=float(np.mean([row["hold_1s_final_pos_cm"] for row in result])),
-    )
-    (args.output / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n")
-    (args.output / "native_strict.json").write_text(json.dumps(strict, indent=2, allow_nan=False) + "\n")
-    print(json.dumps(summary, indent=2))
-
+    return result, strict, stats
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -220,6 +216,7 @@ def main():
     parser.add_argument("--object_mass_scale", type=float)
     parser.add_argument("--object_friction_scale", type=float)
     parser.add_argument("--command_bias_seed", type=int)
+    parser.add_argument("--eval_asset_limit", type=int, default=25)
     parser.add_argument("--nominal_from_hold50", action="store_true",
                         help="verify unextended inputs against the checkpoint's extended training command prefix")
     args = parser.parse_args()

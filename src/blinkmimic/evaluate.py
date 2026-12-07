@@ -14,11 +14,14 @@ Robustness: ``--dr_from <robot>`` evaluates under that robot's training randomiz
 from __future__ import annotations
 
 import argparse
+import gc
 import glob
 import json
 import os
 import sys
 import time
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--robot", type=str, default="g1", help="robot package under blinkmimic/ (g1)")
@@ -39,11 +42,15 @@ parser.add_argument("--zero_residual", action="store_true", help="run the zero-a
 parser.add_argument("--goal_frames", type=int, default=None, help="reference history length; training checkpoint has priority")
 parser.add_argument("--reward_profile", choices=["blinkmimic", "wuji_v1"], default="blinkmimic")
 parser.add_argument("--record", type=str, default=None, help="save trajectories (npz) for rendering")
+parser.add_argument("--eval_asset_limit", type=int, default=25, help="maximum physical assets in a single evaluation scene")
+parser.add_argument("--prepare_only", action="store_true", help=argparse.SUPPRESS)
 parser.add_argument("--motion_dir", type=str, default=None, help="defaults to the robot's motion directory")
 parser.add_argument("--human_command_dir", type=str, default=None,
                     help="separate prerecorded causal human wrist and finger commands, aligned to the motion clips")
 parser.add_argument("--eval_init_human_command", action="store_true",
                     help="start each evaluation clip at its causal hand command, with zero hand velocity")
+parser.add_argument("--nominal_from_hold50", action="store_true",
+                    help="verify seen evaluation commands against their extended training prefixes")
 parser.add_argument("--wrist_translation_limit", type=float, default=None)
 parser.add_argument("--wrist_rotation_limit", type=float, default=None)
 parser.add_argument("--human_command_anchor", action="store_true",
@@ -95,6 +102,8 @@ if args.dynamic_object and not (args.object_mjcf or args.object_mjcf_dir):
     raise ValueError("--dynamic_object requires --object_mjcf or --object_mjcf_dir")
 if args.context_manifest and not args.dynamic_object:
     raise ValueError("--context_manifest requires --dynamic_object")
+if args.nominal_from_hold50 and not (args.ckpt and args.eval_init_human_command and args.human_command_dir):
+    parser.error("--nominal_from_hold50 requires a checkpoint and strict human-command evaluation")
 
 import dataclasses
 import re
@@ -106,13 +115,19 @@ import blinkmimic.networks as networks
 from blinkmimic.actions import WRIST_ROTATION, WRIST_TRANSLATION
 from blinkmimic.dr import ObjectCommandPerturbation, XiLayout
 from blinkmimic.env import TACTILE_DIM, TrackingSim, make_sim, resolve_context_mjcfs, resolve_object_mjcfs
+from blinkmimic.evaluation_aggregation import (
+    checkpoint_for_nominal_commands, contact_error_metrics, merge_evaluations, merge_traces, wrist_smoothness,
+)
 from blinkmimic.kinematics import Kinematics
 from blinkmimic.mdp import MAX_STEP_REWARD, MDP, RewardCfg, flashdex_object_error_features, flashdex_object_features
 from blinkmimic.motion import MotionLib
 from blinkmimic.networks import Policy, TacReconstruction, policy_kwargs
 from blinkmimic.robot import RobotSpec, get_robot
 from blinkmimic.rotations import mat_to_quat, mm3, mv3, yaw_mat
-from blinkmimic.tacdfm import PAD_COUNT, PAD_WIDTH, reconstruction_errors, reconstruction_target
+from blinkmimic.sharding import evaluation_shards
+from blinkmimic.tacdfm import (
+    PAD_COUNT, PAD_WIDTH, WRIST_HISTORY_DIM, reconstruction_errors, reconstruction_proprio, reconstruction_target,
+)
 
 
 def transfer_dr(target: RobotSpec, source: RobotSpec, parts: str = "all") -> RobotSpec:
@@ -143,36 +158,52 @@ torch.manual_seed(args.seed)
 dev = "cuda:0"
 robot = get_robot(args.robot)
 loaded_checkpoint = torch.load(args.ckpt, map_location="cpu", weights_only=True) if args.ckpt else None
+if args.nominal_from_hold50:
+    loaded_checkpoint = checkpoint_for_nominal_commands(loaded_checkpoint, args.human_command_dir)
 phase3 = loaded_checkpoint["args"] if loaded_checkpoint is not None else vars(args)
 blind_actor = bool(phase3.get("blind_actor", False))
 physical_tactile = bool(phase3.get("tacdfm", False))
 tactile_v2 = bool(phase3.get("tacdfm_v2", False))
 dual_dr = bool(phase3.get("dual_dr", False))
 perturbation = ObjectCommandPerturbation(args.object_mass_scale, args.object_friction_scale, args.command_bias_seed)
-if args.mass_sensitivity and not (args.diagnose_tacdfm and tactile_v2):
+if args.mass_sensitivity and not (args.diagnose_tacdfm and tactile_v2 and not phase3.get("tacdfm_scale")):
     raise ValueError("--mass_sensitivity requires Phase 3.5 H3 diagnostics")
 if args.dr_from:
     robot = transfer_dr(robot, robot if args.dr_from == "self" else get_robot(args.dr_from), args.dr_parts)
     print("pd_gain_scale on this robot:", robot.dr.pd_gain_scale)
 kin = Kinematics(robot, dev)
-motion = MotionLib.from_dir(args.motion_dir or robot.motion_dir, robot, kin, dev)
-if args.human_command_dir:
-    motion.load_human_commands(args.human_command_dir)
-object_mjcfs = resolve_object_mjcfs(args.object_mjcf_dir, motion.clip_object_ids, args.dynamic_object)
-context_mjcfs = resolve_context_mjcfs(args.context_manifest, motion.names)
-object_count = len(object_mjcfs) if object_mjcfs is not None else int(args.object_mjcf is not None)
-object_count += len(set(context_mjcfs.values()))
-mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), XiLayout(robot, dev, object_dr=dual_dr).dim, robot.sensing,
-          cfg=RewardCfg(profile=args.reward_profile),
-          include_root_position_error=robot.include_root_position_error, wrist_residual=args.wrist_residual,
-          proprio_only=blind_actor)
-C = len(motion.names)
-N = C * args.repeats
-clip_of = torch.arange(N, device=dev) % C
+files = sorted(glob.glob(os.path.join(args.motion_dir or robot.motion_dir, robot.motion_glob)))
+motion_shards = evaluation_shards(files, args.eval_asset_limit) if args.object_mjcf_dir else [files]
+
+
+def make_evaluation_env(files):
+    motion = MotionLib(files, kin, dev, robot.load_motion)
+    if args.human_command_dir:
+        motion.load_human_commands(args.human_command_dir)
+    object_mjcfs = resolve_object_mjcfs(args.object_mjcf_dir, motion.clip_object_ids, args.dynamic_object)
+    context_mjcfs = resolve_context_mjcfs(args.context_manifest, motion.names)
+    object_count = len(object_mjcfs) if object_mjcfs is not None else int(args.object_mjcf is not None)
+    object_count += len(set(context_mjcfs.values()))
+    mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev),
+              XiLayout(robot, dev, object_dr=dual_dr).dim, robot.sensing, cfg=RewardCfg(profile=args.reward_profile),
+              include_root_position_error=robot.include_root_position_error, wrist_residual=args.wrist_residual,
+              proprio_only=blind_actor)
+    return TrackingSim(make_sim(robot, object_count=object_count), len(files) * args.repeats, robot, motion, mdp,
+                       dev, eval_mode=True, randomize=args.dr_from is not None,
+                       object_mjcf=args.object_mjcf, dynamic_object=args.dynamic_object, object_mjcfs=object_mjcfs,
+                       object_ref_velocity=args.object_ref_velocity, action_mode=args.action_mode,
+                       residual_scale=args.action_residual_scale, residual_clip=args.action_residual_clip,
+                       residual_ema=.5 if args.action_residual_ema is None else args.action_residual_ema,
+                       context_mjcfs=context_mjcfs, human_command_anchor=args.human_command_anchor,
+                       eval_init_human_command=args.eval_init_human_command, physical_tactile=physical_tactile,
+                       tactile_v2=tactile_v2, dual_dr=dual_dr, perturbation=perturbation)
 
 
 @torch.no_grad()
-def evaluate(env: TrackingSim, ck: dict | None, record: str | None = None) -> dict:
+def evaluate(env: TrackingSim, ck: dict | None, record: str | None = None, *, shard_stats=None) -> dict:
+    motion, mdp = env.motion, env.mdp
+    C, N = len(motion.names), env.num_envs
+    clip_of = torch.arange(N, device=dev) % C
     a_ = ck["args"] if ck is not None else {
         "wrist_residual": args.wrist_residual, "causal_goal": True, "goal_frames": args.goal_frames or 5, "hist": 1,
     }
@@ -231,6 +262,7 @@ def evaluate(env: TrackingSim, ck: dict | None, record: str | None = None) -> di
     privileged_error = bool(a_.get("pi_object_error", False))
     privileged_object = privileged_object or privileged_error
     tactile_z_dim = int(a_.get("tactile_z_dim", 32))
+    kinematics_only = bool(a_.get("tacdfm_scale", False))
     tactile_hidden = int(a_.get("tactile_hidden", 128))
     networks.AMP_DTYPE = torch.bfloat16 if a_.get("amp", "none") == "bf16" else None
     widths = lambda key, default: tuple(int(x) for x in a_.get(key, default).split(","))  # noqa: E731
@@ -255,7 +287,8 @@ def evaluate(env: TrackingSim, ck: dict | None, record: str | None = None) -> di
             raise ValueError("--diagnose_tacdfm requires one rollout per clip")
         if not tacdfm:
             raise ValueError("--diagnose_tacdfm requires the paired TacDFM Actor and reconstruction weights")
-        decoder = TacReconstruction(mdp.obs_dim * Hh, tactile_z_dim).to(dev)
+        proprio_width = mdp.obs_dim + (WRIST_HISTORY_DIM if kinematics_only else 0)
+        decoder = TacReconstruction(proprio_width * Hh, tactile_z_dim, kinematics_only=kinematics_only).to(dev)
         decoder.load_state_dict(ck["rec_live" if args.live_policy else "rec"])
         decoder.eval()
     h3_errors, h3_masks, mass_observations = [], [], []
@@ -267,6 +300,7 @@ def evaluate(env: TrackingSim, ck: dict | None, record: str | None = None) -> di
     ret = torch.zeros(N, device=dev)
     steps = torch.zeros(N, device=dev)
     hist = None
+    wrist_history = ()
     tactile_hist = None
     tactile_hidden_state = None
     object_hist = None
@@ -293,6 +327,12 @@ def evaluate(env: TrackingSim, ck: dict | None, record: str | None = None) -> di
     tip_sum = torch.zeros(N, device=dev)
     keypoint_sum = torch.zeros(N, device=dev)
     contact_frames = torch.zeros(N, device=dev)
+    last_contact = torch.zeros(N, dtype=torch.bool, device=dev)
+    contact_d2_sum = torch.zeros(N, device=dev)
+    contact_d2_count = torch.zeros(N, device=dev)
+    phase_sums = torch.zeros(4, device=dev, dtype=torch.float64)
+    phase_counts = torch.zeros(4, device=dev, dtype=torch.long)
+    phases = torch.arange(4, device=dev)[:, None]
     jitter_count = torch.zeros(N, device=dev)
     wrist_d2_sum = torch.zeros(N, device=dev)
     finger_d2_sum = torch.zeros(N, device=dev)
@@ -323,7 +363,14 @@ def evaluate(env: TrackingSim, ck: dict | None, record: str | None = None) -> di
         valid = alive & (step_index >= args.mt_grace_steps)
         dp, dq = S[0] - previous_p, S[4] - previous_q
         jitter_valid = alive & (step_index >= 2)
-        wrist_d2_sum.add_(torch.where(jitter_valid, (dp - previous_dp).norm(dim=-1), 0.0))
+        wrist_d2 = (dp - previous_dp).norm(dim=-1)
+        wrist_d2_sum.add_(torch.where(jitter_valid, wrist_d2, 0.0))
+        contact_d2_valid = jitter_valid & last_contact
+        contact_d2_sum.add_(torch.where(contact_d2_valid, wrist_d2, 0.0))
+        contact_d2_count.add_(contact_d2_valid)
+        phase_mask = (phases == step_index.long() % 4) & alive & (step_index > 0)
+        phase_sums.add_(torch.where(phase_mask, dp.norm(dim=-1) * 1000, 0.0).sum(-1, dtype=torch.float64))
+        phase_counts.add_(phase_mask.sum(-1))
         finger_d2_sum.add_(torch.where(jitter_valid, (dq - previous_dq).abs().mean(dim=-1), 0.0))
         jitter_count.add_(jitter_valid)
         mask = alive.unsqueeze(-1)
@@ -364,10 +411,18 @@ def evaluate(env: TrackingSim, ck: dict | None, record: str | None = None) -> di
             keypoint_sum.add_(torch.where(valid, keypoint_error, 0.0))
         metric_count.add_(valid.float())
 
-    def record_reconstruction(S, obs_hist, context, touch, valid):
-        pred = decoder(context, pi.obs_norm(obs_hist).flatten(-2))
+    def append_wrist_history(S, previous):
+        if not kinematics_only:
+            return ()
+        if not previous:
+            return tuple(x.unsqueeze(1).expand(-1, Hh, *x.shape[1:]) for x in S[:2])
+        return tuple(torch.cat((h[:, 1:], x.unsqueeze(1)), dim=1) for h, x in zip(previous, S[:2]))
+
+    def record_reconstruction(S, obs_hist, wrist_hist, context, touch, valid):
+        pred = decoder(context, reconstruction_proprio(pi.obs_norm(obs_hist), *wrist_hist))
         pred = pred * decoder.target_norm.std() + decoder.target_norm.mean
-        target = reconstruction_target(S, env.object_state(), env.tactile_object_properties())
+        properties = None if kinematics_only else env.tactile_object_properties()
+        target = reconstruction_target(S, env.object_state(), properties)
         h3_errors.append(reconstruction_errors(pred, target))
         h3_masks.append(valid & (touch.view(N, PAD_COUNT, PAD_WIDTH)[..., 0] > .5).any(-1))
         if args.mass_sensitivity:
@@ -397,7 +452,8 @@ def evaluate(env: TrackingSim, ck: dict | None, record: str | None = None) -> di
                 object_hist = obj.unsqueeze(1).repeat(1, Hh, 1) if object_hist is None else torch.cat((object_hist[:, 1:], obj.unsqueeze(1)), 1)
             a = pi(hist, env.command_goal(K), context=context, object_hist=object_hist)
             if decoder is not None:
-                record_reconstruction(S, hist, context, touch, alive)
+                wrist_history = append_wrist_history(S, wrist_history)
+                record_reconstruction(S, hist, wrist_history, context, touch, alive)
         accumulate_metrics(env.f, alive, steps, S, save=bool(record))
         if record:
             traj["root_p"].append(S[0].cpu()), traj["root_quat"].append(mat_to_quat(S[1]).cpu())
@@ -406,7 +462,8 @@ def evaluate(env: TrackingSim, ck: dict | None, record: str | None = None) -> di
                 traj["object_q"].append(active_object_q().cpu())
         out = env.step(a)
         if dynamic_object_eval:
-            contact_frames.add_(alive & out.get("contact_any", out["tactile1"].bool().any(dim=-1)))
+            last_contact.copy_(out["contact_any"] if "contact_any" in out else out["tactile1"].bool().any(dim=-1))
+            contact_frames.add_(alive & last_contact)
         ret += torch.where(alive, out["r"], 0.0)
         steps += alive.float()
         # Include the final post-step state, which has no subsequent loop iteration.
@@ -418,7 +475,8 @@ def evaluate(env: TrackingSim, ck: dict | None, record: str | None = None) -> di
                 final_touch = env.tactile_obs()
                 final_hist = torch.cat((hist[:, 1:], env.observe().unsqueeze(1)), 1)
                 _, final_context = pi.tactile_encoder.step(final_touch, tactile_hidden_state)
-                record_reconstruction(final_state, final_hist, final_context, final_touch, finished)
+                final_wrist_history = append_wrist_history(final_state, wrist_history)
+                record_reconstruction(final_state, final_hist, final_wrist_history, final_context, final_touch, finished)
         env.f = torch.minimum(env.f, clip_end - 1)  # finished clips keep stepping; keep f+1 in range
     clip_len = motion.clip_len[clip_of]
     norm = ret / ((clip_len - 1).float() * MAX_STEP_REWARD)
@@ -451,6 +509,11 @@ def evaluate(env: TrackingSim, ck: dict | None, record: str | None = None) -> di
             "tip_m": float(tip_mean.view(args.repeats, C)[:, i].mean().item()),
             "keypoint_m": float(keypoint_mean.view(args.repeats, C)[:, i].mean().item()),
             "wrist_d2_mm": float(wrist_d2_mm.view(args.repeats, C)[:, i].mean().item()),
+            "wrist_d2_contact_mm": (
+                float(contact_d2_sum.view(args.repeats, C)[:, i].sum().item()) * 1000
+                / float(contact_d2_count.view(args.repeats, C)[:, i].sum().item())
+                if bool(contact_d2_count.view(args.repeats, C)[:, i].any()) else None
+            ),
             "finger_d2_deg": float(finger_d2_deg.view(args.repeats, C)[:, i].mean().item()),
             "contact_frames": int(contact_frames.view(args.repeats, C)[:, i].min().item()),
             "hand_contact_frac": float(hand_contact_frac.view(args.repeats, C)[:, i].mean().item()),
@@ -493,6 +556,12 @@ def evaluate(env: TrackingSim, ck: dict | None, record: str | None = None) -> di
         "per_clip_mt_obj_rate": {motion.names[i]: round(obj_c[i].item(), 3) for i in range(C)},
         "per_clip_metrics": clip_metrics,
     }
+    phase_totals, phase_steps = phase_sums.cpu().numpy(), phase_counts.cpu().numpy()
+    contact_d2 = [row["wrist_d2_contact_mm"] for row in clip_metrics.values() if row["wrist_d2_contact_mm"] is not None]
+    res.update(wrist_smoothness(phase_totals, phase_steps, contact_d2))
+    if shard_stats is not None:
+        shard_stats.update(nominal_steps=int((clip_len - 1).sum()), phase_sums=phase_totals,
+                           phase_counts=phase_steps, contact_d2=contact_d2)
     if commands is not None:
         res["human_command_sha256"] = commands.sha256
         res["human_command_anchor"] = args.human_command_anchor
@@ -503,16 +572,19 @@ def evaluate(env: TrackingSim, ck: dict | None, record: str | None = None) -> di
                                     command_bias_seed=perturbation.command_seed,
                                     command_bias_by_clip=dict(zip(motion.names, env.command_bias[:C].tolist())))
     if decoder is not None:
-        names = ("position_cm", "orientation_deg", "linear_velocity_mps", "angular_velocity_radps",
-                 "mass_relative_pct", "inertia_log_error")
+        names = ("position_cm", "orientation_deg", "linear_velocity_mps", "angular_velocity_radps")
+        if not kinematics_only:
+            names += ("mass_relative_pct", "inertia_log_error")
         errors, mask = torch.stack(h3_errors), torch.stack(h3_masks)
         selected = errors[mask]
         if not bool(torch.isfinite(selected).all()):
             raise FloatingPointError("nonfinite reconstruction error on a physical contact frame")
+        errors_np = selected.cpu().numpy()
         res["tacdfm_h3"] = dict(contact_frames=int(mask.sum()), clips_with_contact=int(mask.any(0).sum()),
                                contact_frames_by_clip=dict(zip(motion.names, mask.sum(0).tolist())),
-                               metrics={name: dict(mean=float(x.mean()), median=float(torch.quantile(x, .5))) if len(x) else None
-                                        for name, x in zip(names, selected.T)})
+                               metrics=contact_error_metrics(names, errors_np))
+        if shard_stats is not None:
+            shard_stats["h3_errors"] = errors_np
         if args.mass_sensitivity:
             frames, predictions, targets = (torch.stack(v) for v in zip(*mass_observations))
             res["h3_mass_samples"] = {
@@ -538,60 +610,84 @@ def evaluate(env: TrackingSim, ck: dict | None, record: str | None = None) -> di
     return res
 
 
-sim_cfg = make_sim(robot, object_count=object_count)
-env = TrackingSim(sim_cfg, N, robot, motion, mdp, dev, eval_mode=True, randomize=args.dr_from is not None,
-                  object_mjcf=args.object_mjcf, dynamic_object=args.dynamic_object, object_mjcfs=object_mjcfs,
-                  object_ref_velocity=args.object_ref_velocity,
-                  action_mode=args.action_mode, residual_scale=args.action_residual_scale,
-                  residual_clip=args.action_residual_clip,
-                  residual_ema=0.5 if args.action_residual_ema is None else args.action_residual_ema,
-                  context_mjcfs=context_mjcfs, human_command_anchor=args.human_command_anchor,
-                  eval_init_human_command=args.eval_init_human_command, physical_tactile=physical_tactile,
-                  tactile_v2=tactile_v2, dual_dr=dual_dr, perturbation=perturbation)
-if args.zero_residual:
-    res = evaluate(env, None, args.record)
-    print(json.dumps({k: v for k, v in res.items() if k != "per_clip"}, indent=1))
-    sys.exit(0)
-if args.ckpt:
-    res = evaluate(env, loaded_checkpoint, args.record)
-    print(json.dumps({k: v for k, v in res.items() if k != "per_clip"}, indent=1))
-    if args.record is None and (args.dr_from or args.repeats > 1):
-        tag = f"dr-{args.dr_from or 'none'}{'' if args.dr_parts == 'all' else '-' + args.dr_parts}_x{args.repeats}"
-        json.dump(res, open(args.ckpt.replace(".pt", f"_eval_{tag}.json"), "w"), indent=1)
-    sys.exit(0)
-out_csv = os.path.join(args.run_dir, "strict_eval.csv")
-done = set()
-if os.path.exists(out_csv):
-    with open(out_csv) as stream:
-        include_jitter = "wrist_d2_mm" in stream.readline().split(",")
-        done = {int(line.split(",")[0]) for line in stream if line.strip()}
-else:
-    include_jitter = True
-    open(out_csv, "w").write(
-        "iteration,train_wall_h,saved_at,eval_at,norm_return,norm_return_framew,n_failed,n_task_failed,"
-        "task_success_rate,sr_mt,sr_mt_obj,failed,task_failed,object_early_failed,wrist_d2_mm,finger_d2_deg\n"
-    )
-while True:
-    ckpts = sorted(glob.glob(os.path.join(args.run_dir, "ckpt_*.pt")))[:: args.every]
-    todo = [c for c in ckpts if int(os.path.basename(c)[5:11]) not in done]
-    for c in todo:
-        it = int(os.path.basename(c)[5:11])
-        ck = torch.load(c, map_location=dev)
-        t0 = time.time()
-        res = evaluate(env, ck)
-        line = (f"{it},{ck['wall_time'] / 3600:.4f},{ck['saved_at']},{time.strftime('%Y-%m-%d %H:%M:%S')},"
-                f"{res['norm_return']:.4f},{res['norm_return_framew']:.4f},{res['n_failed']},{res['n_task_failed']},"
-                f"{res['task_success_rate']:.4f},{res['sr_mt']:.4f},{res['sr_mt_obj']:.4f},"
-                f"{'|'.join(res['failed'])},{'|'.join(res['task_failed'])},{'|'.join(res['object_early_failed'])}")
-        if include_jitter:
-            line += f",{res['wrist_d2_mm']:.6g},{res['finger_d2_deg']:.6g}"
-        line += "\n"
-        open(out_csv, "a").write(line)
-        json.dump(res, open(c.replace(".pt", "_eval.json"), "w"), indent=1)
-        print(f"[eval] it {it} ({ck['wall_time'] / 3600:.2f} h): norm return {res['norm_return']:.4f}, "
-              f"tracking_failed {res['n_failed']}/{C}, task_success {res['task_success_rate']:.4f} "
-              f"({time.time() - t0:.0f}s)", flush=True)
-        done.add(it)
-    if not args.watch:
-        break
-    time.sleep(60)
+
+env = make_evaluation_env(files) if len(motion_shards) == 1 and not args.prepare_only else None
+
+
+def evaluate_all(ck, record=None):
+    if env is not None:
+        return evaluate(env, ck, record)
+    results, stats, records = [], [], []
+    with TemporaryDirectory(prefix="blinkmimic-shard-record-") as tmp:
+        for subset in motion_shards:
+            shard = make_evaluation_env(subset)
+            stat = {}
+            path = str(Path(tmp) / f"{len(results)}.npz") if record else None
+            results.append(evaluate(shard, ck, path, shard_stats=stat))
+            stats.append(stat)
+            records.append(path)
+            del shard
+            gc.collect()
+            torch.cuda.empty_cache()
+        if record:
+            merge_traces(records, record, starts="clip_start", lengths="clip_len", frames="f",
+                         time_fields=("root_p", "root_quat", "q", "alive", "object_q",
+                                      "object_pos_error", "object_rot_error"),
+                         clip_fields=("object_ids",), refs=("ref_object_p", "ref_object_R",
+                                                           "ref_root_p", "ref_root_R", "ref_q"),
+                         repeats=args.repeats)
+    return merge_evaluations(results, stats)
+
+
+def run_cli():
+    if args.zero_residual:
+        res = evaluate_all(None, args.record)
+        print(json.dumps({k: v for k, v in res.items() if k != "per_clip"}, indent=1))
+        sys.exit(0)
+    if args.ckpt:
+        res = evaluate_all(loaded_checkpoint, args.record)
+        print(json.dumps({k: v for k, v in res.items() if k != "per_clip"}, indent=1))
+        if args.record is None and (args.dr_from or args.repeats > 1):
+            tag = f"dr-{args.dr_from or 'none'}{'' if args.dr_parts == 'all' else '-' + args.dr_parts}_x{args.repeats}"
+            json.dump(res, open(args.ckpt.replace(".pt", f"_eval_{tag}.json"), "w"), indent=1)
+        sys.exit(0)
+    out_csv = os.path.join(args.run_dir, "strict_eval.csv")
+    done = set()
+    if os.path.exists(out_csv):
+        with open(out_csv) as stream:
+            include_jitter = "wrist_d2_mm" in stream.readline().split(",")
+            done = {int(line.split(",")[0]) for line in stream if line.strip()}
+    else:
+        include_jitter = True
+        open(out_csv, "w").write(
+            "iteration,train_wall_h,saved_at,eval_at,norm_return,norm_return_framew,n_failed,n_task_failed,"
+            "task_success_rate,sr_mt,sr_mt_obj,failed,task_failed,object_early_failed,wrist_d2_mm,finger_d2_deg\n"
+        )
+    while True:
+        ckpts = sorted(glob.glob(os.path.join(args.run_dir, "ckpt_*.pt")))[:: args.every]
+        todo = [c for c in ckpts if int(os.path.basename(c)[5:11]) not in done]
+        for c in todo:
+            it = int(os.path.basename(c)[5:11])
+            ck = torch.load(c, map_location=dev)
+            t0 = time.time()
+            res = evaluate_all(ck)
+            line = (f"{it},{ck['wall_time'] / 3600:.4f},{ck['saved_at']},{time.strftime('%Y-%m-%d %H:%M:%S')},"
+                    f"{res['norm_return']:.4f},{res['norm_return_framew']:.4f},{res['n_failed']},{res['n_task_failed']},"
+                    f"{res['task_success_rate']:.4f},{res['sr_mt']:.4f},{res['sr_mt_obj']:.4f},"
+                    f"{'|'.join(res['failed'])},{'|'.join(res['task_failed'])},{'|'.join(res['object_early_failed'])}")
+            if include_jitter:
+                line += f",{res['wrist_d2_mm']:.6g},{res['finger_d2_deg']:.6g}"
+            line += "\n"
+            open(out_csv, "a").write(line)
+            json.dump(res, open(c.replace(".pt", "_eval.json"), "w"), indent=1)
+            print(f"[eval] it {it} ({ck['wall_time'] / 3600:.2f} h): norm return {res['norm_return']:.4f}, "
+                  f"tracking_failed {res['n_failed']}/{len(files)}, task_success {res['task_success_rate']:.4f} "
+                  f"({time.time() - t0:.0f}s)", flush=True)
+            done.add(it)
+        if not args.watch:
+            break
+        time.sleep(60)
+
+
+if not args.prepare_only:
+    run_cli()

@@ -178,7 +178,6 @@ class ReplayBuffer:
             hist_d["object_s"] = self.data["object_s"][hrows, henv]
         if "tactile" in self.data:
             hist_d["tactile"] = self.data["tactile"][hrows, henv]
-        if "tactile_properties" in self.data:
             valid = offsets[None, :] <= torch.minimum(ep_step, age)[:, None]
             hist_d["tactile_valid"] = valid
             if "command_bias" in self.data:

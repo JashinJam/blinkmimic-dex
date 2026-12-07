@@ -7,7 +7,7 @@ import torch.nn as nn
 
 from .mdp import inv_dim, invariant_features
 from .rotations import mat_to_6d, mm3, mv3, so3_exp, so3_log, yaw_mat
-from .tacdfm import PAD_DIM, RECON_DIM, PadContext
+from .tacdfm import KINEMATIC_RECON_DIM, PAD_DIM, RECON_DIM, SCALE_LATENT_DIM, PadContext
 
 
 def mlp(inp: int, hidden: list[int], out: int, act=nn.ELU, layer_norm: bool = False) -> nn.Sequential:
@@ -438,13 +438,21 @@ class Policy(nn.Module):
 class TacReconstruction(nn.Module):
     """Training-only decoder, owned by the trainer and saved separately from the Actor."""
 
-    def __init__(self, proprio_dim, latent_dim):
+    def __init__(self, proprio_dim, latent_dim, *, kinematics_only=False):
         super().__init__()
-        self.decoder = mlp(proprio_dim + latent_dim, [128, 64], RECON_DIM, act=nn.SiLU)
-        self.target_norm = RunningNorm(RECON_DIM, eps=1e-4)
+        if kinematics_only and latent_dim != SCALE_LATENT_DIM:
+            raise ValueError("balanced reconstruction requires a 64D tactile latent")
+        self.proprio_encoder = (nn.Sequential(
+            nn.Linear(proprio_dim, 128), nn.LayerNorm(128), nn.SiLU(),
+            nn.Linear(128, SCALE_LATENT_DIM), nn.LayerNorm(SCALE_LATENT_DIM), nn.SiLU(),
+        ) if kinematics_only else nn.Identity())
+        proprio_width = SCALE_LATENT_DIM if kinematics_only else proprio_dim
+        target_width = KINEMATIC_RECON_DIM if kinematics_only else RECON_DIM
+        self.decoder = mlp(proprio_width + latent_dim, [128, 64], target_width, act=nn.SiLU)
+        self.target_norm = RunningNorm(target_width, eps=1e-4)
 
     def forward(self, context, proprio):
-        return run_mlp(self.decoder, torch.cat((context, proprio), -1))
+        return run_mlp(self.decoder, torch.cat((context, self.proprio_encoder(proprio)), -1))
 
     def loss(self, context, proprio, target, contacted, update=True):
         if update:

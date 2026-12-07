@@ -221,6 +221,8 @@ class TrackingSim:
                  context_mjcfs: dict[str, str] | None = None, human_command_anchor: bool = False,
                  eval_init_human_command: bool = False, physical_tactile: bool = False,
                  tactile_v2: bool = False, dual_dr: bool = False, dr_seed: int = 0,
+                 tactile_mass_targets: bool = True,
+                 fixed_world_assets: bool = False,
                  perturbation: ObjectCommandPerturbation = ObjectCommandPerturbation()):  # fmt: skip
         """``randomize`` (default: not eval_mode) switches domain randomization, observation noise and
         delay, and pushes; ``eval_mode`` switches evaluation bookkeeping (no auto-reset, episode starts
@@ -235,6 +237,9 @@ class TrackingSim:
         ):
             raise ValueError("human-command initialization requires unanchored deterministic command evaluation")
         self.eval_init_human_command = eval_init_human_command
+        self.tactile_mass_targets = tactile_mass_targets and physical_tactile and not eval_mode
+        if fixed_world_assets and (eval_mode or object_mjcfs is None or num_envs < len(object_mjcfs)):
+            raise ValueError("a training shard needs at least one world for each of its assets")
         if dual_dr and (not mdp.proprio_only or not dynamic_object or human_command_anchor or motion.human_commands is None):
             raise ValueError("object and command DR requires the unanchored object-blind causal Actor")
         if perturbation != ObjectCommandPerturbation() and (not eval_mode or not dual_dr):
@@ -335,7 +340,7 @@ class TrackingSim:
             if len(motion.clip_object_ids) != len(motion.names) or any(x is None for x in motion.clip_object_ids):
                 raise ValueError("multi-object MJCF selection requires object_id metadata for every motion clip")
             missing_ids = sorted(set(motion.clip_object_ids) - set(self.object_ids))
-            if missing_ids:
+            if missing_ids and not fixed_world_assets:
                 raise ValueError(f"motion clips refer to unresolved object ids: {missing_ids}")
         assert list(self.robot.joint_names) == list(robot.joint_names), self.robot.joint_names
         self.N = num_envs
@@ -370,8 +375,15 @@ class TrackingSim:
             self._object_qadr = self._object_vadr = self._hidden_object_pose = None
         self._object_index_by_id = {object_id: i for i, object_id in enumerate(self.object_ids)}
         self._object_index_by_clip = torch.tensor(
-            [self._object_index_by_id.get(x, 0) for x in motion.clip_object_ids], dtype=torch.long, device=device
+            [self._object_index_by_id.get(x, -1) for x in motion.clip_object_ids], dtype=torch.long, device=device
         ) if object_mjcfs is not None else None
+        self._world_asset = self._asset_bins = None
+        if fixed_world_assets:
+            self._world_asset = torch.arange(num_envs, device=device) % len(self.object_ids)
+            bin_assets = self._object_index_by_clip[motion.bin_clip]
+            self._asset_bins = torch.arange(len(self.object_ids), device=device)[:, None] == bin_assets
+            if not bool(self._asset_bins.any(-1).all()):
+                raise ValueError("a training shard asset has no motion bins")
         self.active_object_index = torch.zeros(self.N, dtype=torch.long, device=device)
         self.eval_mode = eval_mode
         self.randomize = (not eval_mode) if randomize is None else randomize
@@ -656,7 +668,8 @@ class TrackingSim:
         return touch
 
     # ------------------------------------------------------------------ reset
-    def sample_frames(self, n: int, gate: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+    def sample_frames(self, n: int, gate: torch.Tensor | None = None,
+                      env_ids: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         """``gate`` (reset_masked): a 0-dim bool; the running average bin_w_avg only advances where it is true (the
         eager reset samples only when an episode ended)."""
         m = self.motion
@@ -686,7 +699,11 @@ class TrackingSim:
                 f"bin_G_finite={bool(torch.isfinite(self.bin_G).all())} "
                 f"bin_w_avg_finite={bool(torch.isfinite(self.bin_w_avg).all())}"
             )
-        bins = torch.multinomial(probs, n, replacement=True)
+        if self._world_asset is None:
+            bins = torch.multinomial(probs, n, replacement=True)
+        else:
+            allowed = self._asset_bins[self._world_asset[env_ids]]
+            bins = torch.multinomial(probs * allowed, 1).squeeze(-1)
         start = m.bin_start[bins]
         end = torch.minimum(start + 50, m.clip_end[m.bin_clip[bins]])  # keep >= 1 step before the clip end
         f = start + (torch.rand(n, device=self.device) * (end - start).float()).long()
@@ -709,9 +726,13 @@ class TrackingSim:
             v, w, qd = torch.zeros_like(p), torch.zeros_like(p), torch.zeros_like(q)
         else:
             if frames is None:
-                frames, bins = self.sample_frames(n)
+                frames, bins = self.sample_frames(n, env_ids=env_ids)
             else:
                 bins = m.frame_bin[frames]
+                if self._world_asset is not None:
+                    assets = self._object_index_by_clip[m.clip_id[frames]]
+                    if not torch.equal(assets, self._world_asset[env_ids]):
+                        raise ValueError("an explicit reset must use the world's assigned shard asset")
             p, R, v, w, q, qd = (x.clone() for x in m.ref_state(frames))
         if self.reset_noise:
             u = lambda half: torch.stack([torch.empty(n, device=dev).uniform_(-h, h) for h in half], -1)  # noqa: E731
@@ -954,7 +975,7 @@ class TrackingSim:
         S = self.state()
         object_s = self.object_state() if self.dynamic_object else None
         tactile = self.tactile_obs() if self.dynamic_object else None
-        properties = self.tactile_object_properties() if self.pad_sensor is not None and not self.eval_mode else None
+        properties = self.tactile_object_properties() if self.tactile_mass_targets else None
         xi = self.xi.clone()
         bias = self.command_bias
         a_prev = self.a_prev.clone()
