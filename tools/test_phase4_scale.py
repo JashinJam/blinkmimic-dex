@@ -128,7 +128,7 @@ class Phase4Tests(unittest.TestCase):
         history = dict(o=obs, s=wrist, tactile=raw_touch, tactile_valid=valid)
         consumed = []
 
-        def imagine(S, O, hist, action, f, xi, xi_n, g, context, obj, bias):
+        def imagine(S, O, hist, action, f, xi, xi_n, g, context, obj, bias, geometry):
             consumed.append(context.detach().clone())
             return S, O, action, hist, f + 1, g, obj, action
 
@@ -141,7 +141,7 @@ class Phase4Tests(unittest.TestCase):
         ns = dict(torch=torch, dev="cpu", args=SimpleNamespace(pi_batch=batch, horizon=24, blind_actor=True,
                   tactile_gru=False, tacdfm=True, tacdfm_v2=True, tacdfm_scale=True, wrist_residual=True),
                   sample_valid_starts=lambda *a: (samples, history), unflatten_state=lambda x: x,
-                  OBJECT_STATE_DIM=13, normalize_xi=lambda x: x, pipe=SimpleNamespace(stateful=False),
+                  OBJECT_STATE_DIM=13, hand_object_dim=0, normalize_xi=lambda x: x, pipe=SimpleNamespace(stateful=False),
                   pi=pi, reconstruction=rec, reconstruction_target=reconstruction_target,
                   reconstruction_proprio=reconstruction_proprio,
                   contacted_history=contacted_history, modality_dropout_mask=mock, wm=Mock(),

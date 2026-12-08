@@ -18,7 +18,8 @@ parser.add_argument("--device", choices=["cuda:0", "cpu"], default="cuda:0",
                     help="use CPU for a short functional smoke test when no GPU is available")
 parser.add_argument("--num_envs", type=int, default=4096)
 parser.add_argument("--objects_per_shard", type=int, default=0,
-                    help="use a single-device training pool with at most this many assets per scene (1–28)")
+                    help="use a single-device training pool with at most this many assets per scene (1–50)")
+parser.add_argument("--shared_compile_cache", help="persistent, writable cache directory for Inductor and Warp")
 parser.add_argument("--iterations", type=int, default=320_000)
 parser.add_argument("--buffer_steps", type=int, default=1000)
 parser.add_argument("--utd", type=float, default=0.4, help="updates per vectorized simulator step")
@@ -135,6 +136,8 @@ parser.add_argument("--eprobe_async", type=int, default=0,
                          "update the focus distribution once the last step has run (ceil(steps / this) + 1 iterations later "
                          "instead of at once). 0 = off")
 # ---- systems (wall-clock only; the same updates up to floating-point rounding) ----
+parser.add_argument("--no_reuse_rollout_geometry", action="store_true",
+                    help="ablation: recompute the world-model and tactile geometry separately")
 parser.add_argument("--collect_graph", action="store_true",
                     help="engineering, with --graph_early: one collection step up to the episode ends (observation, policy "
                          "and action noise, simulator step incl. MuJoCo Warp's solver loop, reward, buffer write, normalizer "
@@ -233,8 +236,6 @@ if args.horizon_ramp_iters < 0 or (args.horizon_ramp_iters and (args.horizon_sta
     parser.error("a horizon ramp needs an initial horizon and at least three rounds")
 if not 0 <= args.wm_failure_frac <= 1 or (args.wm_failure_frac and args.wm_failure_horizon < args.wm_window - 1):
     parser.error("failure sampling requires a fraction in [0, 1] and a horizon that fits the window")
-if args.cuda_graph and (args.horizon_ramp_iters or args.wm_failure_frac):
-    parser.error("horizon ramps and failure-window sampling require eager update scheduling")
 args.wm_object_frame = "rigid_next_wrist" if args.wrist_residual else "current_wrist"
 
 if args.object_mjcf and args.object_mjcf_dir:
@@ -290,13 +291,13 @@ if args.blind_actor:
         parser.error("--blind_actor requires causal human commands and excludes privileged or legacy Actor inputs")
 if args.dual_dr and (not (args.blind_actor and args.wm_object_state and args.dynamic_object
                           and args.wrist_residual and args.robot == "sharpa")
-                     or args.collect_graph or args.cuda_graph or args.reset_masked or args.eprobe_share
+                     or args.collect_graph or args.reset_masked or args.eprobe_share
                      or args.eprobe_graph or args.eprobe_async):
     parser.error("--dual_dr requires the eager causal Sharpa configuration")
-if not 0 <= args.objects_per_shard <= 28 or (
+if not 0 <= args.objects_per_shard <= 50 or (
     args.objects_per_shard and not (args.dual_dr and args.object_mjcf_dir)
 ):
-    parser.error("--objects_per_shard must be 1–28 for the multi-object causal DR configuration")
+    parser.error("--objects_per_shard must be 1–50 for the multi-object causal DR configuration")
 if args.tacdfm_v2 and not (args.tacdfm and args.dual_dr and args.hist == 10):
     parser.error("--tacdfm_v2 requires --tacdfm --dual_dr and a 10-frame history")
 if args.tacdfm_scale and not (args.tacdfm_v2 and args.tactile_z_dim in (None, 64)):
@@ -306,7 +307,7 @@ if args.tactile_z_dim is None:
 if args.tacdfm:
     if not (args.blind_actor and args.wm_object_state and args.dynamic_object and args.wrist_residual and args.robot == "sharpa"):
         parser.error("--tacdfm requires the blind Sharpa Actor and a privileged rigid-object world model")
-    if (args.cuda_graph or args.collect_graph or args.reset_masked or args.wm_mirror or args.eprobe_share
+    if (args.collect_graph or args.reset_masked or args.wm_mirror or args.eprobe_share
             or args.eprobe_graph or args.eprobe_async or args.ckpt_light or args.pi_opt != "adam"):
         parser.error("--tacdfm requires eager collection, paired full checkpoints and Adam policy updates")
 if args.tactile_gru:
@@ -316,6 +317,11 @@ if args.tactile_gru:
         raise ValueError("--tactile_gru currently uses eager collection, resets, and evaluation")
     if args.eprobe_graph or args.eprobe_async:
         raise ValueError("--tactile_gru currently supports only the eager evaluation-guided sweep")
+
+if args.shared_compile_cache:
+    cache = os.path.abspath(os.path.expanduser(args.shared_compile_cache))
+    os.environ["TORCHINDUCTOR_CACHE_DIR"] = os.path.join(cache, "inductor")
+    os.environ["WARP_CACHE_PATH"] = os.path.join(cache, "warp")
 
 import torch
 import torch.nn as nn
@@ -496,13 +502,16 @@ start_it, wall_offset, sim_steps = 0, 0.0, 0
 
 def load_opt_states(ck: dict):
     """Optimizer states of a checkpoint; with --cuda_graph the device learning-rate tensors are kept (filled)."""
-    lr_t = {id(o): [g["lr"] for g in o.param_groups] for o in (opt_wm, opt_pi, opt_v)}
-    opt_wm.load_state_dict(ck["opt_wm"]), opt_pi.load_state_dict(ck["opt_pi"]), opt_v.load_state_dict(ck["opt_v"])
-    for o in (opt_wm, opt_pi, opt_v):
-        for g, lr0 in zip(o.param_groups, lr_t[id(o)]):
-            if torch.is_tensor(lr0) and g["lr"] is not lr0:
-                lr0.fill_(float(g["lr"]))
-                g["lr"] = lr0
+    for opt, key in ((opt_wm, "opt_wm"), (opt_pi, "opt_pi"), (opt_v, "opt_v")):
+        runtime = [{name: group[name] for name in ("lr", "capturable", "fused") if name in group}
+                   for group in opt.param_groups]
+        opt.load_state_dict(ck[key])
+        for group, settings in zip(opt.param_groups, runtime):
+            lr = settings.pop("lr")
+            group.update(settings)
+            if torch.is_tensor(lr) and group["lr"] is not lr:
+                lr.fill_(float(group["lr"]))
+                group["lr"] = lr
 
 
 INIT_BINS = None  # --resume: reset-sampler statistics, copied into the simulator once it exists
@@ -578,8 +587,9 @@ def _tactile_context(geometry, pd_target, xi_n):
     return dict(pd_target=pd_target, scene_ctx=geometry[..., -7:], xi_n=xi_n[..., -2:])
 
 
-def _predict_tactile(S, O, f, pd_target=None, xi_n=None):
-    geometry = _hand_object(S, O, f)
+def _predict_tactile(S, O, f, pd_target=None, xi_n=None, geometry=None):
+    if geometry is None:
+        geometry = _hand_object(S, O, f)
     context = _tactile_context(geometry, pd_target, xi_n) if args.tacdfm_v2 else {}
     return wm.predict_tactile(S, O, geometry, **context)
 
@@ -588,13 +598,15 @@ def _pd_target(a, f, bias=None):
     return finger_pd_target(motion.command_joints(f, bias=bias), a) if args.wrist_residual else None
 
 
-def _model_step(S, O, a, a_prev, xi_n, f, f1, bias=None):
+def _model_step(S, O, a, a_prev, xi_n, f, f1, bias=None, geometry=None):
+    if geometry is None:
+        geometry = _hand_object(S, O, f)
     if args.wrist_residual:
         reference_root, _ = wrist_step_target(motion, S, f, f1, a, a_prev, CONTROL_DT, bias=bias)
     else:
         reference_root = motion.ref_state(f1)[:4] if robot.kinematic_root else None
     prediction = wm.step(S, a, a_prev, xi_n, O, reference_root=reference_root, scene_ctx=_scene_context(f),
-                         pd_target=_pd_target(a, f, bias), hand_object=_hand_object(S, O, f))
+                         pd_target=_pd_target(a, f, bias), hand_object=geometry)
     return prediction if OBJECT_STATE_DIM else (prediction, None)
 
 
@@ -604,18 +616,23 @@ def _wm_rollout(s, a, a_prev, xi, f, object_s=None, command_bias=None):
     preds = []
     O = object_s[:, 0] if OBJECT_STATE_DIM else None
     object_preds, tactile_preds = [], []
+    # Replay can cross a reset. The sharded simulator keeps each world's collision
+    # asset fixed, so f_j and the previous f1 still select the same SDF.
+    reuse_geometry = args.tacdfm and hand_object_dim and args.objects_per_shard and not args.no_reuse_rollout_geometry
+    geometry = hand_object_c(S, O, f[:, 0]) if reuse_geometry else None
     for j in range(args.wm_window):
         fj = f[:, j]
         f1 = motion.next_frame(fj)
         step = model_step_c if hand_object_dim else _model_step
         bias = command_bias[:, j] if command_bias is not None else None
         xi_n = normalize_xi(xi[:, j])
-        S, O = step(S, O, a[:, j], a_prev[:, j], xi_n, fj, f1, bias)
+        S, O = step(S, O, a[:, j], a_prev[:, j], xi_n, fj, f1, bias, geometry)
         if OBJECT_STATE_DIM:
             object_preds.append(O)
         if args.tacdfm:
             target = _pd_target(a[:, j], fj, bias) if args.tacdfm_v2 else None
-            tactile_preds.append(predict_tactile_c(S, O, f1, target, xi_n))
+            geometry = hand_object_c(S, O, f1) if reuse_geometry else None
+            tactile_preds.append(predict_tactile_c(S, O, f1, target, xi_n, geometry))
         preds.append(S)
     robot_preds = tuple(torch.stack([P[i] for P in preds], 1) for i in range(6))
     return (robot_preds, torch.stack(object_preds, 1) if OBJECT_STATE_DIM else None,
@@ -654,10 +671,10 @@ def _actor_goal(S, f, bias=None):
     return motion.goal(f, K, bias=bias, wrist_position=S[0] if bias is not None else None)
 
 
-def _imag_step(S, O, o_hist, a_prev, f, xi, xi_n, g, context=None, object_hist=None, bias=None):
+def _imag_step(S, O, o_hist, a_prev, f, xi, xi_n, g, context=None, object_hist=None, bias=None, geometry=None):
     a, logits = _imag_action(o_hist, g, a_prev, context, object_hist)
     f1 = motion.next_frame(f)
-    S1, O1 = _model_step(S, O, a, a_prev, xi_n, f, f1, bias)
+    S1, O1 = _model_step(S, O, a, a_prev, xi_n, f, f1, bias, geometry)
     o1 = mdp.add_noise(mdp.obs(S1, a, xi, f1))
     o_hist = torch.cat((o_hist[:, 1:], o1.unsqueeze(1)), 1)
     if object_hist is not None:
@@ -724,6 +741,7 @@ def _critic_input(S, O, f, xi_n):
     return torch.cat((features, motion.goal(f, CRITIC_K, teacher=True)), dim=-1)
 
 
+hand_object_c = torch.compile(_hand_object)
 model_step_c = torch.compile(_model_step)
 predict_tactile_c = torch.compile(_predict_tactile) if args.tacdfm else None
 # Keep the eight-step rollout, while compiling its larger FK/SDF step only once.
@@ -767,9 +785,14 @@ def _mirror_windows(w: dict, n: int) -> dict:
 failure_starts = None
 
 
-def wm_update():
-    w = buffer.sample_windows(args.wm_batch, args.wm_window,
-                              failure_starts=failure_starts, failure_frac=args.wm_failure_frac)
+def sample_wm_windows():
+    return buffer.sample_windows(args.wm_batch, args.wm_window,
+                                 failure_starts=failure_starts, failure_frac=args.wm_failure_frac)
+
+
+def wm_update(w=None):
+    if w is None:
+        w = sample_wm_windows()
     if mirror is not None:
         w = _mirror_windows(w, int(args.wm_batch * args.wm_mirror))
     S_hat, O_hat, touch_hat = wm_rollout(w["s"], w["a"], w["a_prev"], w["xi"], w["f"], w.get("object_s"), w.get("command_bias"))
@@ -813,31 +836,48 @@ def sample_valid_starts(B: int, horizon: int):
 
 
 @torch.no_grad()
-def ema_update():
+def ema_update(average, model):
     """The EMA step of ``AveragedModel.update_parameters`` (same lerp) without its host-side first-call test; the
     host-side counter n_averaged is advanced by the training loop."""
-    avg = list(pi_avg.module.parameters()) + list(pi_avg.module.buffers())
-    live = [t.detach() for t in list(pi.parameters()) + list(pi.buffers())]
-    assert all(t.is_floating_point() for t in avg)
-    torch._foreach_lerp_(avg, live, 1 - args.pi_ema)
+    avg = list(average.module.parameters())
+    live = list(model.parameters())
+    avg_buffers, live_buffers = list(average.module.buffers()), list(model.buffers())
+    if average.use_buffers:
+        avg.extend(avg_buffers)
+        live.extend(live_buffers)
+    torch._foreach_lerp_(avg, [t.detach() for t in live], 1 - args.pi_ema)
+    if not average.use_buffers:
+        for dest, src in zip(avg_buffers, live_buffers):
+            dest.copy_(src)
 
 
 class Graphed:
     """Run ``fn`` eagerly until ``ready()``; then eagerly on a side stream for ``warmup`` calls, capture it as a CUDA
     graph on the next call and replay it from then on. Each call is one update; outputs are cloned out of the graph pool."""
 
-    def __init__(self, fn, ready, warmup: int = 3):
+    def __init__(self, fn, ready, warmup: int = 3, prepare=None):
         self.fn, self.ready, self.warmup, self.calls, self.graph, self.out = fn, ready, warmup, 0, None, None
+        self.prepare, self.inputs = prepare, None
+
+    def _run(self):
+        return self.fn() if self.prepare is None else self.fn(self.inputs)
 
     def __call__(self):
         if self.graph is None and not self.ready():
             return self.fn()
+        if self.prepare is not None:
+            fresh = self.prepare()
+            if self.inputs is None:
+                self.inputs = fresh
+            else:
+                for key, tensor in self.inputs.items():
+                    tensor.copy_(fresh[key])
         self.calls += 1
         if self.calls <= self.warmup:
             side = torch.cuda.Stream()
             side.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(side):
-                out = self.fn()
+                out = self._run()
             torch.cuda.current_stream().wait_stream(side)
             return out
         if self.graph is None:
@@ -846,7 +886,7 @@ class Graphed:
             t0 = time.time()
             self.graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(self.graph):
-                self.out = self.fn()
+                self.out = self._run()
             torch.cuda.synchronize()
             print(f"cuda_graph: captured {self.fn.__name__} in {time.time() - t0:.1f} s, "
                   f"{torch.cuda.memory_reserved() / 2**30:.1f} GB reserved", flush=True)  # fmt: skip
@@ -900,6 +940,8 @@ def policy_update(update_actor=True, horizon=None):
     g = g0
     S0 = S
     Ss, Os, As, Aps, Fs, logits_energy = [], [], [], [], [], []
+    reuse_geometry = args.tacdfm and hand_object_dim and not pipe.stateful and not args.no_reuse_rollout_geometry
+    geometry = hand_object_c(S, O, f) if reuse_geometry else None
     for _ in range(horizon):
         f0 = f
         Aps.append(a_prev)
@@ -910,12 +952,13 @@ def policy_update(update_actor=True, horizon=None):
             )
         else:
             S, O, a_prev, o_hist, f, g, object_hist, logits = imag_step(
-                S, O, o_hist, a_prev, f, xi, xi_n, g, actor_context, object_hist, bias
+                S, O, o_hist, a_prev, f, xi, xi_n, g, actor_context, object_hist, bias, geometry
             )
         if args.tacdfm:
+            geometry = hand_object_c(S, O, f) if reuse_geometry else None
             with torch.no_grad():
                 target = _pd_target(a_prev, f0, bias) if args.tacdfm_v2 else None
-                touch_hat = predict_tactile_c(S, O, f, target, xi_n)
+                touch_hat = predict_tactile_c(S, O, f, target, xi_n, geometry)
             hidden, context = pi.tactile_encoder.imagined_step(touch_hat, hidden)
         Ss.append(S), Os.append(O), As.append(a_prev), Fs.append(f)
         if args.wrist_residual and update_actor:
@@ -1008,13 +1051,11 @@ def _update_actor(loss):
         opt_pi.step()
     else:
         NONFINITE.add_(1)
-    if pi_avg is not None:
-        if GRAPH and int(pi_avg.n_averaged) > 0:
-            ema_update()
-        else:
+    if not GRAPH:
+        if pi_avg is not None:
             pi_avg.update_parameters(pi)
-    if rec_avg is not None:
-        rec_avg.update_parameters(reconstruction)
+        if rec_avg is not None:
+            rec_avg.update_parameters(reconstruction)
     return gn
 
 
@@ -1221,18 +1262,21 @@ def collect(n_steps: int, stats: dict):
             stats["task_fail"].append(out["task_object_fail"].float().sum())
             stats["done"].append(out["done"].float().sum())
 
-if GRAPH:
-    assert not args.reset_masked or args.collect_graph, "--reset_masked needs --collect_graph"
+assert not args.reset_masked or args.collect_graph, "--reset_masked needs --collect_graph"
+if args.collect_graph:
+    assert args.graph_early and not env.push_enabled and not pipe.stateful, \
+        "--collect_graph: needs --graph_early; no pushes, sensing state"
     if args.reset_masked:
         env.use_static_focus()
-    assert not args.collect_graph or (args.graph_early and not env.push_enabled and not pipe.stateful), \
-        "--collect_graph: needs --graph_early; no pushes, sensing state"
+if GRAPH or args.collect_graph:
     buffer.use_device_ptr(device_size=args.graph_early)
+if GRAPH:
     # captured sampling has static bounds (buffer.size): capture once the buffer is full (--graph_early: device-side
     # bounds, capture at once)
     full = (lambda: True) if args.graph_early else (lambda: buffer.size == buffer.T)
-    wm_update_g = Graphed(wm_update, full)
-    policy_update_g = Graphed(policy_update, lambda: full() and int(pi_avg.n_averaged if pi_avg is not None else 1) > 0)
+    # The dynamic failure bank remains eager. Only fixed-size sampled windows enter the graph.
+    wm_update_g = Graphed(wm_update, full, prepare=sample_wm_windows if args.wm_failure_frac else None)
+    policy_update_g = Graphed(policy_update, full)
 else:
     wm_update_g, policy_update_g = wm_update, policy_update
 
@@ -1545,11 +1589,17 @@ for it in range(start_it, args.iterations):
         open(os.path.join(args.log_dir, "policy_start.txt"), "w").write(f"{it + 1}\n")
     if it >= args.wm_only_iters:
         update_actor = it >= policy_start
-        n_avg0 = int(pi_avg.n_averaged) if pi_avg is not None else 0
-        result = policy_update_g() if GRAPH and update_actor else policy_update(update_actor, horizon)
+        result = (policy_update_g() if GRAPH and update_actor and horizon == args.horizon
+                  else policy_update(update_actor, horizon))
         pl, vl, ir, gn, surv, aux, sat = result
-        if update_actor and GRAPH and pi_avg is not None and int(pi_avg.n_averaged) == n_avg0:
-            pi_avg.n_averaged += 1  # ema_update (and a graph replay) does not advance the host-side counter
+        if update_actor and GRAPH:
+            for average, model in ((pi_avg, pi), (rec_avg, reconstruction)):
+                if average is not None:
+                    if int(average.n_averaged) > 0:
+                        ema_update(average, model)
+                        average.n_averaged += 1
+                    else:
+                        average.update_parameters(model)
         agg["pi"].append(pl), agg["v"].append(vl), agg["ir"].append(ir), agg["gn"].append(gn), agg["surv"].append(surv)
         if not args.tacdfm or update_actor:
             agg["aux"].append(aux)

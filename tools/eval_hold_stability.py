@@ -20,6 +20,7 @@ import torch
 from blinkmimic.env import TrackingSim
 from blinkmimic.evaluation_aggregation import checkpoint_for_nominal_commands, merge_evaluations, merge_traces
 from blinkmimic.motion import CONTROL_DT
+from blinkmimic.rotations import mat_to_quat
 
 
 HOLD_STEPS = 50
@@ -117,7 +118,7 @@ def run(args):
         for i, subset in enumerate(module["motion_shards"]):
             env = module["make_evaluation_env"](subset)
             path = Path(tmp) / f"{i}.npz"
-            rows, strict, stats = measure_shard(env, module["evaluate"], ck, path)
+            rows, strict, stats = measure_shard(env, module["evaluate"], ck, path, record_hand=args.record_hand)
             result.extend(rows)
             strict_results.append(strict)
             strict_stats.append(stats)
@@ -132,7 +133,9 @@ def run(args):
             copyfile(traces[0], trace)
         else:
             merge_traces(traces, trace, starts=None, lengths="nominal_frames", frames="frames",
-                         time_fields=("pos", "vz", "contact"), clip_fields=("ref_final_pos",), hold=HOLD_STEPS)
+                         time_fields=("pos", "vz", "contact") + (("root_p", "root_quat", "q", "object_quat")
+                                                                   if args.record_hand else ()),
+                         clip_fields=("ref_final_pos",), hold=HOLD_STEPS)
     result.sort(key=lambda row: row["clip"])
     with (args.output / "per_clip.csv").open("w", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=list(result[0]))
@@ -154,7 +157,7 @@ def run(args):
     print(json.dumps(summary, indent=2))
 
 
-def measure_shard(env, evaluate, ck, trace):
+def measure_shard(env, evaluate, ck, trace, *, record_hand=False):
     if not ck["args"].get("causal_goal"):
         raise ValueError("hold replay requires a checkpoint using causal goal history")
     model = env.sim.mj_model
@@ -177,6 +180,9 @@ def measure_shard(env, evaluate, ck, trace):
     rows = []
     q_addresses = torch.stack([obj.indexing.free_joint_q_adr[:3] for obj in env.objects])
     z_addresses = torch.stack([obj.indexing.free_joint_v_adr[2] for obj in env.objects])
+    if record_hand:
+        quat_addresses = torch.stack([obj.indexing.free_joint_q_adr[3:7] for obj in env.objects])
+    hand_rows = []
 
     def step_to_hold_end(sim, action):
         # Keep native policy inference, history, reset and physics. Ignore early
@@ -187,6 +193,10 @@ def measure_shard(env, evaluate, ck, trace):
         vz = sim.sim.data.qvel.gather(1, z_addresses[sim.active_object_index, None]).squeeze(1)
         contact = out["contact_any"] if "contact_any" in out else out["tactile1"].bool().any(-1)
         rows.append((sim.f.clone(), position, vz, contact))
+        if record_hand:
+            root_p, root_R, _, _, q, _ = sim.state()
+            object_quat = sim.sim.data.qpos.gather(1, quat_addresses[sim.active_object_index])
+            hand_rows.append((root_p, mat_to_quat(root_R), q, object_quat))
         return out
 
     with patch.object(TrackingSim, "step", step_to_hold_end):
@@ -202,8 +212,12 @@ def measure_shard(env, evaluate, ck, trace):
                            hold_steps=HOLD_STEPS, **values))
     if sum(row["strict_mt_pass"] for row in result) != len(result) - strict["n_task_failed"]:
         raise AssertionError("strict MT denominator mismatch")
+    hand = {}
+    if record_hand:
+        hand = {key: torch.stack(items).cpu().numpy()
+                for key, items in zip(("root_p", "root_quat", "q", "object_quat"), zip(*hand_rows))}
     np.savez_compressed(trace, names=motion.names, frames=frame, pos=pos, vz=vz,
-                        contact=contact, ref_final_pos=reference, nominal_frames=lengths)
+                        contact=contact, ref_final_pos=reference, nominal_frames=lengths, **hand)
     return result, strict, stats
 
 def main():
@@ -213,6 +227,8 @@ def main():
     parser.add_argument("--human_command_dir", type=Path)
     parser.add_argument("--eval_init_human_command", action="store_true")
     parser.add_argument("--live_policy", action="store_true")
+    parser.add_argument("--record_hand", action="store_true",
+                        help="include hand and object poses for each post-reset frame in the replay trace")
     parser.add_argument("--object_mass_scale", type=float)
     parser.add_argument("--object_friction_scale", type=float)
     parser.add_argument("--command_bias_seed", type=int)
