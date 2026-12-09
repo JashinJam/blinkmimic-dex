@@ -1,5 +1,7 @@
 """Wuji actor, bounded pressure world model, and smooth SHAC objective terms."""
 
+from math import log
+
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -15,6 +17,7 @@ PROPRIO = 156
 PRESSURE = 240
 CONTEXT = 10
 PRESSURE_THRESHOLD = .02
+PRESSURE_LOGIT_CUTOFF = log(PRESSURE_THRESHOLD / (1. - PRESSURE_THRESHOLD))
 
 
 def hand_state(state):
@@ -216,8 +219,7 @@ def pressure_loss(logits, target):
     measured = target > 0.
     predicted = bounded_pressure(logits)
     regression = F.smooth_l1_loss(predicted, target, reduction="none", beta=.03)
-    cutoff = torch.logit(logits.new_tensor(PRESSURE_THRESHOLD))
-    presence = F.binary_cross_entropy_with_logits(logits - cutoff, measured.float(), reduction="none")
+    presence = F.binary_cross_entropy_with_logits(logits - PRESSURE_LOGIT_CUTOFF, measured.float(), reduction="none")
     return ((1. + 4. * measured) * (regression + .1 * presence)).mean(-1)
 
 

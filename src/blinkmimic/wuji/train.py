@@ -362,6 +362,13 @@ def main():
                     opt_actor=learner.actor_opt.state_dict(), opt_critic=learner.critic_opt.state_dict())
     if learner.decoder is not None:
         snapshot["decoder"] = learner.decoder.state_dict()
+    if "seed" in replay.data:
+        ages = torch.arange(replay.size, device=collector.sim.device)
+        index = replay.rows(ages)
+        snapshot["streaming_seeds"] = {
+            key: replay.data[key][index].cpu() for key in ("seed", "clip", "frame")
+        }
+        snapshot["streaming_seeds"]["online_hidden"] = collector.history.seed.cpu()
     pending = args.output / "last.pt.tmp"
     torch.save(snapshot, pending)
     pending.replace(args.output / "last.pt")

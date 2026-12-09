@@ -143,6 +143,17 @@ class WujiGate(unittest.TestCase):
         for output in checks:
             torch.testing.assert_close(output, replay, atol=1e-6, rtol=0)
 
+    def test_streaming_buffer_seed_replays_the_current_frame(self):
+        encoder = PressureEncoder("streaming").eval()
+        frames = torch.rand(2, 10, 240)
+        memory = torch.zeros(2, 256)
+        with torch.no_grad():
+            for frame in frames[:, :-1].unbind(1):
+                memory, _ = encoder.step(frame, memory)
+            _, online = encoder.step(frames[:, -1], memory)
+            _, replay = encoder.initialize(frames, torch.ones(2, 10, dtype=torch.bool), seed=memory)
+        torch.testing.assert_close(online, replay, atol=1e-6, rtol=0)
+
     def test_imagined_tactile_detaches_and_decoder_uses_real_contact(self):
         clip = self.clip
         state = self.task.reference[clip, 6]
