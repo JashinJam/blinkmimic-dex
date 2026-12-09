@@ -7,12 +7,16 @@ reward the simulator transitions are labeled with.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import mujoco
 import numpy as np
 import torch
 
-from .robot import RobotSpec
 from .rotations import axis_angle_to_mat, mm3, mv3, quat_to_mat
+
+if TYPE_CHECKING:
+    from .robot import RobotSpec
 
 
 class Kinematics:

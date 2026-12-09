@@ -73,7 +73,13 @@ def _build(path):
     geoms = _collision_geoms(m)
     if len(free) != 1 or not geoms:
         raise ValueError(f"{path}: SDF requires a single free body with collision geometry")
-    root = m.jnt_bodyid[free[0]]
+    return build_body_asset(m, m.jnt_bodyid[free[0]], geoms, m.geom(name).id)
+
+
+def build_body_asset(m, root, geoms, probe):
+    """Build one rigid body's atlas entry from an already compiled scene."""
+    if not geoms:
+        raise ValueError(f"Missing collision geometry for body {m.body(root).name}")
     d = mujoco.MjData(m)
     mujoco.mj_kinematics(m, d)
     root_p, root_R = d.xpos[root], d.xmat[root].reshape(3, 3)
@@ -86,8 +92,7 @@ def _build(path):
     local = np.stack((x.ravel(), y.ravel(), z.ravel()), axis=-1)
     world = local @ root_R.T + root_p
     distance = np.full(len(local), np.inf)
-    probe_pos = d.geom_xpos[m.geom(name).id]
-    probe = m.geom(name).id
+    probe_pos = d.geom_xpos[probe]
     geom_distance = mujoco.mj_geomDistance
     for geom, (low, high, planes) in zip(geoms, boxes):
         # An AABB gives a lower bound outside the shape; keep all interior candidates.
@@ -144,11 +149,12 @@ def _load_asset(path, cache_dir):
 
 
 class ObjectSDF(torch.nn.Module):
-    def __init__(self, paths, cache_dir, device):
+    def __init__(self, paths, cache_dir, device, *, assets=None):
         super().__init__()
-        cache_dir = Path(cache_dir)
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        assets = [_load_asset(path, cache_dir) for path in paths]
+        if assets is None:
+            cache_dir = Path(cache_dir)
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            assets = [_load_asset(path, cache_dir) for path in paths]
         self.num_objects = len(assets)
         for key in ("lower", "upper", "props"):
             self.register_buffer(key, torch.stack([asset[key] for asset in assets]).to(device))

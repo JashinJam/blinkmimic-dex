@@ -1,0 +1,371 @@
+"""Single-device BlinkMimic SHAC on the native TacDFM GRASP environment."""
+
+import argparse
+import csv
+from copy import deepcopy
+import hashlib
+import json
+from pathlib import Path
+import time
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+from blink_graph import Graphed
+from dex_supermimic.rl.dex_supermimic.grasp_task import angle_between, unpack
+from blinkmimic.networks import Critic, RunningNorm
+from blinkmimic.objective import actor_objective
+from .geometry import WujiGeometry, load_atlas
+from .model import (
+    ContactDecoder, WujiActor, WujiWorldModel, command, gather_hand_reference, hand_observation,
+    pressure_counts, pressure_loss, smooth_reward,
+)
+from .physics import Collector, EvaluationPolicy, official_evaluation
+from .replay import WujiReplay
+
+HORIZON = 24
+WINDOW = 8
+GAMMA = .99
+LAMBDA = .95
+BOOT_GRAD_SCALE = .2
+PI_CLIP_VALUE = .1
+
+
+def _wm_rollout(model, geometry, sample, reuse=True):
+    state = sample["s"][:, 0]
+    clip = sample["clip"][:, 0]
+    context = geometry.context[clip]
+    predictions, touch = [], []
+    # A sampled window stays in the world's assigned scene even after a reset.
+    features = geometry(state, clip) if reuse else None
+    for j in range(WINDOW):
+        if not reuse:
+            features = geometry(state, clip)
+        target = sample["target"][:, j]
+        action, previous = (sample[key][:, j] for key in ("action", "previous"))
+        state = model.step(state, features, target, action, previous, context)
+        if reuse or model.pressure is not None:
+            features = geometry(state, clip)
+        if model.pressure is not None:
+            touch.append(model.touch_logits(state, features, target, action, previous, context))
+        predictions.append(state)
+    return torch.stack(predictions, 1), torch.stack(touch, 1) if touch else None
+
+
+@torch.no_grad()
+def target_stats(task, geometry):
+    device = task.sim.device
+    counts, first, second = (torch.zeros((2, 19), device=device) for _ in range(3))
+    for i, length in enumerate(task.sim.lengths.tolist()):
+        state = task.reference[i, :length]
+        ids = torch.full((length,), i, device=device, dtype=torch.long)
+        y = geometry.reconstruction(geometry(state, ids, sdf=False), ids)
+        mask = geometry.mask[i, :, None]
+        counts += length * mask
+        first += y.sum(0) * mask
+        second += y.square().sum(0) * mask
+    mean = first / counts.clamp_min(1)
+    floor = mean.new_tensor([1e-3] * 3 + [1e-2] * 6 + [1e-2] * 6 + [1e-4] + [1e-7] * 3)
+    scale = (second / counts.clamp_min(1) - mean.square()).clamp_min(0).sqrt().maximum(floor)
+    return mean, scale
+
+
+def _gae(values, reward, done):
+    last = values[-1]
+    targets = []
+    for t in reversed(range(len(reward))):
+        last = reward[t] + GAMMA * (1. - done[t]) * ((1. - LAMBDA) * values[t + 1] + LAMBDA * last)
+        targets.append(last)
+    return torch.stack(targets[::-1]).clamp(Critic.VALUE_MIN, Critic.VALUE_MAX)
+
+
+def masked_mean(x, mask):
+    return (x * mask).sum() / mask.sum().clamp_min(1)
+
+
+def _privileged(geometry, clip, model):
+    return torch.cat((geometry.object_local.flatten(-2), model.context[clip]), -1)
+
+
+class Learner:
+    def __init__(self, actor, collector, args):
+        self.actor, self.task = actor, collector.task
+        self.geometry = collector.geometry
+        self.args = args
+        device = self.task.sim.device
+        clip = collector.clip[:1]
+        dims = self.geometry(self.task.reference[clip, collector.frame[:1]], clip).features.shape[-1]
+        self.wm = WujiWorldModel(dims, actor.mode == "tac").to(device)
+        self.critic = Critic(dims + 52 + 10, hidden=(512, 256, 128)).to(device)
+        self.target_critic = deepcopy(self.critic).requires_grad_(False)
+        self.decoder = ContactDecoder(*target_stats(self.task, self.geometry)).to(device) if actor.mode == "tac" else None
+        self.actor_params = list(actor.parameters()) + (list(self.decoder.parameters()) if self.decoder is not None else [])
+        options = {"lr": args.lr}
+        if args.cuda_graph:
+            options.update(fused=True, capturable=True)
+        self.wm_opt = torch.optim.Adam(self.wm.parameters(), **options)
+        self.actor_opt = torch.optim.Adam(self.actor_params, **options)
+        self.critic_opt = torch.optim.Adam(self.critic.parameters(), **options)
+        self.wm_update = Update(self.fit_world_model, args.cuda_graph)
+        self.pi_update = Update(self.policy_update, args.cuda_graph)
+
+    def fit_world_model(self, sample):
+        initial = sample["s"][:, 0]
+        clip = sample["clip"][:, 0]
+        with torch.no_grad():
+            self.wm.norm.update(self.wm.inputs(
+                initial, self.geometry(initial, clip), sample["target"][:, 0],
+                sample["action"][:, 0], sample["previous"][:, 0], self.geometry.context[clip]))
+        prediction, pressure = _wm_rollout(self.wm, self.geometry, sample)
+        truth, valid = sample["end"], sample["valid"]
+        mask = self.geometry.mask[sample["clip"]]
+        state_loss = self.wm.state_loss(prediction, truth, mask)
+        loss = masked_mean(state_loss, valid)
+        if pressure is not None:
+            loss = loss + masked_mean(pressure_loss(pressure, sample["next_touch"]), valid)
+        self.wm_opt.zero_grad(set_to_none=True)
+        loss.backward()
+        grad = nn.utils.clip_grad_norm_(self.wm.parameters(), 1.)
+        torch._assert_async(torch.isfinite(loss) & torch.isfinite(grad), "nonfinite Wuji world-model loss or gradient")
+        self.wm_opt.step()
+        with torch.no_grad():
+            _, p, R, _ = unpack(prediction)
+            _, q, Q, _ = unpack(truth)
+            pos = (p - q).norm(dim=-1) * 1000.
+            rot = torch.rad2deg(angle_between(R, Q))
+            metrics = [
+                (pos[:, t] * mask[:, t] * valid[:, t, None]).sum()
+                for t in (0, WINDOW - 1)
+            ] + [
+                (rot[:, t] * mask[:, t] * valid[:, t, None]).sum()
+                for t in (0, WINDOW - 1)
+            ] + [(mask[:, t] & valid[:, t, None]).sum() for t in (0, WINDOW - 1)]
+            out = [loss.detach(), torch.stack(metrics)]
+            for t in (0, WINDOW - 1):
+                if pressure is not None:
+                    out.append(pressure_counts(pressure[:, t], sample["next_touch"][:, t], valid[:, t]))
+            return tuple(out)
+
+    def _critic_input(self, geometry, clip, previous):
+        return torch.cat((geometry.features, previous, self.geometry.context[clip]), -1)
+
+    def policy_update(self, starts):
+        state, clip, frame = (starts[k] for k in ("s", "clip", "frame"))
+        prev, prevprev, residual = (starts[k] for k in ("previous", "older", "residual"))
+        obs = starts["history"]
+        context = self.geometry.context[clip]
+        features = self.geometry(state, clip)
+        recon = state.new_zeros(())
+        memory = z = modality_mask = None
+        if self.actor.mode == "tac":
+            memory, z = self.actor.pressure.initialize(starts["touch"], starts["valid"], starts.get("seed"))
+            target = self.geometry.reconstruction(features, clip).detach()
+            recon = self.decoder.loss(z, self.actor.obs_norm(obs), target, starts["touch"], starts["valid"],
+                                      self.geometry.mask[clip])
+            modality_mask = torch.rand_like(z[:, :1]) < .15
+        self.wm.requires_grad_(False)
+        rewards, dones, values = [], [], []
+        for _ in range(HORIZON):
+            conditions = {}
+            if self.actor.mode == "phy":
+                conditions["privileged"] = _privileged(features, clip, self.geometry)
+            elif self.actor.mode == "tac":
+                conditions["touch_latent"] = z.masked_fill(modality_mask, 0.)
+            goal = gather_hand_reference(self.task.reference, self.task.sim.lengths, clip, frame, self.args.ref_mode)
+            action = self.actor(obs, goal, **conditions)
+            target, residual = command(self.task, action, clip, frame, residual, self.args.ref_mode)
+            values.append(self._critic_input(features, clip, prev).detach())
+            state = self.wm.step(state, features, target, action, prev, context)
+            frame = self.task.next_frame(clip, frame)
+            features = self.geometry(state, clip)
+            reward, done, _ = smooth_reward(self.task, state, clip, frame, action, prev, prevprev, features)
+            done = torch.where(frame >= self.task.sim.lengths[clip] - 1, 1., done)
+            rewards.append(reward)
+            dones.append(done)
+            obs = torch.cat((obs[:, 1:], hand_observation(state, target, self.task.scale)[:, None]), 1)
+            if self.actor.mode == "tac":
+                imagined = self.wm.imagined_touch(state, features, target, action, prev, context)
+                memory, z = self.actor.pressure.step(imagined, memory)
+            prevprev, prev = prev, action
+        reward, done = torch.stack(rewards), torch.stack(dones)
+        last = self._critic_input(features, clip, prev)
+        bootstrap = self.target_critic.bootstrap(last)
+        scaled_bootstrap = bootstrap.detach() + BOOT_GRAD_SCALE * (bootstrap - bootstrap.detach())
+        objective, _, _ = actor_objective(reward, done, scaled_bootstrap, GAMMA, loop_cumprod=self.args.cuda_graph)
+        loss = -objective.mean() + self.args.tactile_aux_weight * recon
+        self.actor_opt.zero_grad(set_to_none=True)
+        loss.backward()
+        grad = nn.utils.clip_grad_norm_(self.actor_params, 1.)
+        nn.utils.clip_grad_value_(self.actor_params, PI_CLIP_VALUE)
+        torch._assert_async(torch.isfinite(loss) & torch.isfinite(grad) & torch.isfinite(recon),
+                            "nonfinite Wuji actor, reconstruction or gradient")
+        self.actor_opt.step()
+        self.wm.requires_grad_(True)
+        with torch.no_grad():
+            values.append(last.detach())
+            x = torch.stack(values)
+            self.critic.norm.update(x[0])
+            self.target_critic.norm.load_state_dict(self.critic.norm.state_dict())
+            estimate = self.target_critic.bootstrap(x)
+            y = _gae(estimate, reward.detach(), done.detach())
+        self.critic_opt.zero_grad(set_to_none=True)
+        critic_loss = F.smooth_l1_loss(self.critic(x[:-1]), y)
+        critic_loss.backward()
+        critic_grad = nn.utils.clip_grad_norm_(self.critic.parameters(), 1.)
+        torch._assert_async(torch.isfinite(critic_loss) & torch.isfinite(critic_grad), "nonfinite Wuji critic update")
+        self.critic_opt.step()
+        self.target_critic.update_target(self.critic)
+        return loss.detach(), recon.detach(), critic_loss.detach(), objective.detach().mean()
+
+
+class Update:
+    """Copy eager replay samples into stable update buffers with optional graph capture."""
+    def __init__(self, fn, graph):
+        self.fn = fn
+        self.sample = None
+        self.graph = Graphed(lambda: self.fn(self.sample), lambda: self.sample is not None) if graph else None
+
+    def __call__(self, sample):
+        if self.graph is None:
+            return self.fn(sample)
+        if self.sample is None:
+            self.sample = {key: value.clone() for key, value in sample.items()}
+        else:
+            for key, value in sample.items():
+                self.sample[key].copy_(value)
+        return self.graph()
+
+
+def _device_time(call):
+    torch.cuda.synchronize()
+    t0 = time.perf_counter()
+    output = call()
+    torch.cuda.synchronize()
+    return output, 1000 * (time.perf_counter() - t0)
+
+
+def diagnostic_row(world, policy, timing, iteration, sim_steps):
+    loss, errors, *tactile = (x.detach().cpu().tolist() for x in world)
+    actor_loss, rec_loss, value_loss, imagined_reward = (float(x) for x in policy)
+    c1, c8 = max(errors[4], 1), max(errors[5], 1)
+    collect_ms, wm_ms, pi_ms = timing
+    row = dict(iteration=iteration, sim_steps=sim_steps, actor_loss=actor_loss, wm_loss=loss,
+               recon_loss=rec_loss, critic_loss=value_loss, imagined_return=imagined_reward,
+               wm_pos1_mm=errors[0]/c1, wm_pos8_mm=errors[1]/c8, wm_rot1_deg=errors[2]/c1,
+               wm_rot8_deg=errors[3]/c8, wm_slots1=errors[4], wm_slots8=errors[5],
+               collect_ms=collect_ms, wm_ms=wm_ms, pi_ms=pi_ms, nonfinite=0)
+    for step, counts in zip((1, 8), tactile):
+        tp, fp, fn, ae, nz, zeros = counts
+        row.update({f"tac_f1_{step}": 2 * tp / max(2 * tp + fp + fn, 1),
+                    f"tac_nonzero_mae_{step}": ae / max(nz, 1),
+                    f"tac_zero_false_positive_{step}": fp / max(zeros, 1),
+                    f"tac_nonzero_count_{step}": nz})
+    return row
+
+
+def arguments():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--manifest", type=Path, required=True)
+    p.add_argument("--atlas", type=Path, required=True)
+    p.add_argument("--output", type=Path, required=True)
+    p.add_argument("--actor_mode", choices=("phy", "tac", "none"), default="phy")
+    p.add_argument("--ref_mode", choices=("future10", "causal"), default="future10")
+    p.add_argument("--gru_mode", choices=("window10", "streaming"), default="window10")
+    p.add_argument("--iterations", type=int, default=50)
+    p.add_argument("--worlds_per_clip", type=int, default=2)
+    p.add_argument("--physics_lanes", type=int, default=8)
+    p.add_argument("--warmup_steps", type=int, default=24)
+    p.add_argument("--buffer", type=int, default=128)
+    p.add_argument("--wm_batch", type=int, default=64)
+    p.add_argument("--wm_batches", type=int, default=2)
+    p.add_argument("--pi_batch", type=int, default=32)
+    p.add_argument("--lr", type=float, default=2e-4)
+    p.add_argument("--tactile_aux_weight", type=float, default=.5)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--cuda_graph", action="store_true", help="capture WM and policy updates independently of physics")
+    p.add_argument("--evaluate", type=Path, help="independently reload this checkpoint and run native MT")
+    args = p.parse_args()
+    if args.buffer < args.warmup_steps or args.warmup_steps < WINDOW:
+        p.error("Replay must hold at least one full world-model window and warmup")
+    return args
+
+
+def main():
+    args = arguments()
+    torch.manual_seed(args.seed)
+    torch.backends.cuda.matmul.allow_tf32 = True
+    RunningNorm.no_sync = args.cuda_graph
+    metadata = dict(actor_mode=args.actor_mode, ref_mode=args.ref_mode, gru_mode=args.gru_mode,
+                    manifest_sha256=hashlib.sha256(args.manifest.read_bytes()).hexdigest())
+    args.output.mkdir(parents=True, exist_ok=True)
+    phase_start = time.perf_counter()
+    if args.evaluate:
+        ck = torch.load(args.evaluate, map_location="cuda:0", weights_only=True)
+        if ck["metadata"] != metadata:
+            raise ValueError("Wuji evaluation mode or manifest differs from checkpoint")
+        actor = WujiActor(args.actor_mode, args.gru_mode).to("cuda:0")
+        actor.load_state_dict(ck["actor"], strict=True)
+        actor.eval()
+        official_evaluation(EvaluationPolicy(actor, args.ref_mode, lambda task: WujiGeometry(task, None, None)),
+                            args.manifest, args.output)
+        result = dict(checkpoint_iteration=ck["iteration"], eval_s=time.perf_counter() - phase_start)
+        (args.output / "reload.json").write_text(json.dumps(result, indent=2) + "\n")
+        print("native MT", result, flush=True)
+        return
+
+    atlas, slots = load_atlas(args.manifest, args.atlas, "cuda:0")
+    actor = WujiActor(args.actor_mode, args.gru_mode).to("cuda:0")
+    collector = Collector(args.manifest, args.worlds_per_clip, actor, lambda task: WujiGeometry(task, atlas, slots),
+                          args.ref_mode, args.physics_lanes, args.seed)
+    learner = Learner(actor, collector, args)
+    replay = WujiReplay(args.buffer)
+    for _ in range(args.warmup_steps):
+        replay.add(collector.step())
+    print("Wuji warmup complete", collector.sim.num_envs, "worlds", flush=True)
+    torch.cuda.synchronize()
+    started = time.perf_counter()
+    metrics = []
+    with (args.output / "train_log.csv").open("x", newline="", buffering=1) as log:
+        for i in range(1, args.iterations + 1):
+            _, collect_ms = _device_time(lambda: replay.add(collector.step()))
+
+            def wm_updates():
+                batches = [learner.wm_update(replay.windows(args.wm_batch, WINDOW)) for _ in range(args.wm_batches)]
+                columns = [torch.stack(column).sum(0) for column in zip(*batches)]
+                columns[0] /= len(batches)
+                return columns
+
+            world, wm_ms = _device_time(wm_updates)
+            policy, pi_ms = _device_time(lambda: learner.pi_update(
+                replay.starts(args.pi_batch, collector.sim.lengths, HORIZON)))
+            steps = collector.sim.num_envs * (args.warmup_steps + i)
+            row = diagnostic_row(world, policy, (collect_ms, wm_ms, pi_ms), i, steps)
+            if not metrics:
+                writer = csv.DictWriter(log, fieldnames=list(row))
+                writer.writeheader()
+            writer.writerow(row)
+            metrics.append(row)
+            if i in (1, args.iterations) or i % 5 == 0:
+                print(json.dumps(row), flush=True)
+    train_s = time.perf_counter() - started
+    speed = dict(iterations=args.iterations, sim_steps=metrics[-1]["sim_steps"], startup_s=started - phase_start,
+                 pure_train_s=train_s, it_per_s=args.iterations / train_s,
+                 peak_torch_gib=torch.cuda.max_memory_reserved() / 2**30, physics_lanes=len(collector.physics.graphs))
+    speed.update({key: sum(line[key] for line in metrics)/len(metrics)
+                  for key in ("collect_ms", "wm_ms", "pi_ms")})
+    (args.output / "speed.json").write_text(json.dumps(speed, indent=2) + "\n")
+    (args.output / "args.json").write_text(json.dumps(vars(args), default=str, indent=2) + "\n")
+    snapshot = dict(metadata=metadata, iteration=args.iterations, actor=actor.state_dict(),
+                    wm=learner.wm.state_dict(), critic=learner.critic.state_dict(),
+                    critic_target=learner.target_critic.state_dict(), opt_wm=learner.wm_opt.state_dict(),
+                    opt_actor=learner.actor_opt.state_dict(), opt_critic=learner.critic_opt.state_dict())
+    if learner.decoder is not None:
+        snapshot["decoder"] = learner.decoder.state_dict()
+    pending = args.output / "last.pt.tmp"
+    torch.save(snapshot, pending)
+    pending.replace(args.output / "last.pt")
+
+
+if __name__ == "__main__":
+    main()
