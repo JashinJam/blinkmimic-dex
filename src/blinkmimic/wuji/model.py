@@ -1,14 +1,12 @@
 """Wuji actor, bounded pressure world model, and smooth SHAC objective terms."""
 
-from math import log
-
 import torch
 from torch import nn
 from torch.nn import functional as F
 
 from dex_supermimic.rl.dex_supermimic.grasp_task import ERROR_FLOOR, angle_between, difference, integrate, unpack
 from blinkmimic.mdp import wuji_object_rot_score
-from blinkmimic.networks import RunningNorm, mlp
+from blinkmimic.networks import RunningNorm, mlp, run_mlp
 from blinkmimic.rotations import mv3
 
 HISTORY = 10
@@ -16,8 +14,11 @@ HAND_STATE = 104
 PROPRIO = 156
 PRESSURE = 240
 CONTEXT = 10
+REWARD_SCALE = .10
+ACTOR_HIDDEN = (2048, 1024, 512, 256)
 PRESSURE_THRESHOLD = .02
-PRESSURE_LOGIT_CUTOFF = log(PRESSURE_THRESHOLD / (1. - PRESSURE_THRESHOLD))
+CONTACT_MARGIN = 2.6
+CONTACT_SHARPNESS = 4.
 
 
 def hand_state(state):
@@ -28,10 +29,13 @@ def hand_observation(state, target, scale):
     return torch.cat((hand_state(state), target / scale), -1)
 
 
-def gather_hand_reference(reference, lengths, clip, frame, mode):
+def reference_indices(lengths, clip, frame, mode, offsets):
     begin = 1 if mode == "future10" else 1 - HISTORY
-    offsets = torch.arange(begin, begin + HISTORY, device=frame.device)
-    indices = (frame[..., None] + offsets).clamp_min(0).minimum(lengths[clip, None] - 1)
+    return (frame[..., None] + begin + offsets).clamp_min(0).minimum(lengths[clip, None] - 1)
+
+
+def gather_hand_reference(reference, lengths, clip, frame, mode):
+    indices = reference_indices(lengths, clip, frame, mode, torch.arange(HISTORY, device=frame.device))
     return hand_state(reference[clip[..., None], indices])
 
 
@@ -63,7 +67,7 @@ def smooth_reward(task, state, clip, frame, action, previous, previous_previous,
     drift = (position_sq + 1e-12).sqrt().masked_fill(~mask, 0.).amax(-1)
     reward = .4 * object_score + .4 * relative_score + .2 * hand_score - .05 * smooth
     done = torch.sigmoid((drift - .20) / .02)
-    return reward, done, drift
+    return REWARD_SCALE * reward, done, drift
 
 
 class PressureEncoder(nn.Module):
@@ -116,31 +120,32 @@ class PressureEncoder(nn.Module):
 
 
 class WujiActor(nn.Module):
-    def __init__(self, mode, gru_mode):
+    def __init__(self, mode, gru_mode, hidden=ACTOR_HIDDEN):
         super().__init__()
         self.mode = mode
         self.obs_norm = RunningNorm(PROPRIO)
         self.goal_norm = RunningNorm(HAND_STATE)
+        self.privileged_norm = RunningNorm(40) if mode == "phy" else None
         self.goal_encoder = nn.Sequential(mlp(HISTORY * HAND_STATE, [2048, 1024, 512, 256], 32), nn.Tanh())
         self.pressure = PressureEncoder(gru_mode) if mode == "tac" else None
         extra = {"phy": 40, "tac": 256, "none": 0}[mode]
-        self.action = mlp(HISTORY * PROPRIO + 32 + extra, [512, 256], 52, act=nn.SiLU, layer_norm=True)
+        self.action = mlp(HISTORY * PROPRIO + 32 + extra, hidden, 52, act=nn.SiLU, layer_norm=True)
         with torch.no_grad():
             self.action[-1].weight.mul_(.01)
             self.action[-1].bias.zero_()
 
     def forward(self, history, goals, *, touch_latent=None, privileged=None):
         h = self.obs_norm(history).flatten(-2)
-        g = self.goal_encoder(self.goal_norm(goals).flatten(-2))
+        g = run_mlp(self.goal_encoder, self.goal_norm(goals).flatten(-2))
         if self.mode == "phy":
             if privileged is None:
                 raise ValueError("BM-Phy requires the current privileged object features")
-            h = torch.cat((h, privileged), -1)
+            h = torch.cat((h, self.privileged_norm(privileged)), -1)
         elif privileged is not None:
             raise ValueError("the blind and tactile actors reject privileged features")
         if self.mode == "tac":
             h = torch.cat((h, touch_latent), -1)
-        return self.action(torch.cat((h, g), -1)).tanh()
+        return run_mlp(self.action, torch.cat((h, g), -1)).tanh()
 
 
 class ContactDecoder(nn.Module):
@@ -154,7 +159,8 @@ class ContactDecoder(nn.Module):
     def loss(self, z, history, target, touch, valid, object_mask):
         contact = ((touch > 0).any(-1) & valid).any(-1)
         supervision = contact[:, None] & object_mask
-        prediction = self.decoder(torch.cat((z, self.proprio(history.flatten(-2))), -1)).unflatten(-1, (2, 19))
+        proprio = run_mlp(self.proprio, history.flatten(-2))
+        prediction = run_mlp(self.decoder, torch.cat((z, proprio), -1)).unflatten(-1, (2, 19))
         err = (prediction - (target - self.target_mean) / self.target_scale).square().mean(-1)
         return (err * supervision).sum() / supervision.sum().clamp_min(1)
 
@@ -165,13 +171,14 @@ class WujiWorldModel(nn.Module):
         width = geometry_dim + 3 * 52 + CONTEXT
         self.norm = RunningNorm(width)
         self.dynamics = mlp(width, [2048, 2048, 2048], 128, act=nn.SiLU, layer_norm=True)
-        self.pressure = mlp(width, [512, 256], PRESSURE, act=nn.SiLU, layer_norm=True) if tactile else None
+        self.pressure = mlp(width, [512, 256], 2 * PRESSURE, act=nn.SiLU, layer_norm=True) if tactile else None
         self.register_buffer("error_floor", torch.tensor(ERROR_FLOOR))
         with torch.no_grad():
             self.dynamics[-1].weight.mul_(.01)
             self.dynamics[-1].bias.zero_()
             if self.pressure is not None:
-                self.pressure[-1].bias.fill_(-6.)
+                self.pressure[-1].bias[:PRESSURE].fill_(-2.5)
+                self.pressure[-1].bias[PRESSURE:].zero_()
 
     @staticmethod
     def inputs(state, geometry, target, action, previous, context):
@@ -179,7 +186,7 @@ class WujiWorldModel(nn.Module):
 
     def step(self, state, geometry, target, action, previous, context):
         features = self.norm(self.inputs(state, geometry, target, action, previous, context))
-        hand, p, r, velocity = (self.dynamics(features) * self.error_floor).split((52, 6, 6, 64), -1)
+        hand, p, r, velocity = (run_mlp(self.dynamics, features) * self.error_floor).split((52, 6, 6, 64), -1)
         hand = hand.unflatten(-1, (2, 26))
         hand = torch.cat((mv3(geometry.rotation, hand[..., :3]), hand[..., 3:]), -1)
         dh, do = velocity.split((52, 12), -1)
@@ -196,7 +203,7 @@ class WujiWorldModel(nn.Module):
 
     def touch_logits(self, state, geometry, target, action, previous, context):
         features = self.norm(self.inputs(state, geometry, target, action, previous, context))
-        return self.pressure(features)
+        return run_mlp(self.pressure, features.detach())
 
     def imagined_touch(self, *args):
         with torch.no_grad():
@@ -212,15 +219,25 @@ class WujiWorldModel(nn.Module):
 
 
 def bounded_pressure(logits):
-    return logits.sigmoid().clamp_max(1. - torch.finfo(logits.dtype).eps)
+    contact, amplitude = logits.split(PRESSURE, -1)
+    gate = ((contact - CONTACT_MARGIN) * CONTACT_SHARPNESS).sigmoid()
+    return (gate * amplitude.sigmoid()).clamp_max(1. - torch.finfo(logits.dtype).eps)
 
 
-def pressure_loss(logits, target):
+def pressure_loss(logits, target, valid):
     measured = target > 0.
+    positive = measured & valid[..., None]
+    negative = ~measured & valid[..., None]
+    contact, amplitude = logits.split(PRESSURE, -1)
     predicted = bounded_pressure(logits)
     regression = F.smooth_l1_loss(predicted, target, reduction="none", beta=.03)
-    presence = F.binary_cross_entropy_with_logits(logits - PRESSURE_LOGIT_CUTOFF, measured.float(), reduction="none")
-    return ((1. + 4. * measured) * (regression + .1 * presence)).mean(-1)
+    magnitude = F.smooth_l1_loss(amplitude.sigmoid(), target, reduction="none", beta=.03)
+    presence = F.binary_cross_entropy_with_logits(contact, measured.float(), reduction="none")
+    pos_count = positive.sum().clamp_min(1)
+    neg_count = negative.sum().clamp_min(1)
+    positive_loss = (positive * (regression + 2. * magnitude + .5 * presence)).sum() / pos_count
+    negative_loss = (negative * (regression + .5 * presence)).sum() / neg_count
+    return positive_loss + negative_loss
 
 
 def pressure_counts(logits, target, valid):

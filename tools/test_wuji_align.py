@@ -3,6 +3,7 @@
 import argparse
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 
@@ -13,11 +14,12 @@ from dex_supermimic.rl.dex_supermimic.grasp_scene import _load_clip
 from dex_supermimic.rl.dex_supermimic.grasp_task import GraspTracking
 from blinkmimic.wuji.geometry import WujiGeometry, load_atlas, masked_geometry
 from blinkmimic.wuji.model import (
-    ContactDecoder, PressureEncoder, WujiActor, WujiWorldModel, bounded_pressure, command, gather_hand_reference,
-    hand_observation, smooth_reward,
+    PRESSURE, REWARD_SCALE, ContactDecoder, PressureEncoder, WujiActor, WujiWorldModel, bounded_pressure, command,
+    gather_hand_reference, hand_observation, pressure_loss, smooth_reward,
 )
-from blinkmimic.wuji.physics import actor_inputs
-from blinkmimic.wuji.train import _wm_rollout
+from blinkmimic.networks import Critic
+from blinkmimic.wuji.physics import EvaluationBatch, OpenLoopPolicy, actor_inputs, explore_action
+from blinkmimic.wuji.train import _gae, _wm_rollout, cosine_lr, critic_input, update_average
 
 
 class WujiGate(unittest.TestCase):
@@ -63,13 +65,111 @@ class WujiGate(unittest.TestCase):
             self.assertTrue(torch.isfinite(ds).all() and torch.isfinite(da).all())
             sign.append(float(ds[1, 52]))
             if value == 0:
-                torch.testing.assert_close(reward, torch.ones_like(reward), atol=2e-6, rtol=0)
+                torch.testing.assert_close(reward, torch.full_like(reward, REWARD_SCALE), atol=1e-7, rtol=0)
+                self.assertLessEqual(reward.max().item(), float(torch.tensor(REWARD_SCALE)))
                 torch.testing.assert_close(da, torch.zeros_like(da), atol=1e-7, rtol=0)
                 self.assertEqual(ds[0, 55:58].abs().max().item(), 0.)
         self.assertLess(abs(sign[0]), 1e-4)
         self.assertGreater(sign[1], 0)
         self.assertLess(sign[2], 0)
         self.assertLess(abs(sign[1] - sign[2]), .05)
+
+    def test_scaled_gae_fits_critic_domain(self):
+        value = torch.full((25, 2), Critic.VALUE_MAX)
+        reward = torch.full_like(value[:-1], REWARD_SCALE)
+        y, limit, clipped = _gae(value, reward, torch.zeros_like(reward))
+        self.assertLess(limit.item(), Critic.VALUE_MAX)
+        self.assertEqual(clipped.item(), 0.)
+        torch.testing.assert_close(y.max(), limit)
+
+    def test_critic_tracks_reference_and_masks_missing_slots(self):
+        task, geo, clip = self.task, self.geometry, self.clip
+        frame = torch.full_like(clip, 9)
+        state = task.reference[clip, frame].clone().requires_grad_()
+        previous = torch.zeros(2, 52)
+        offsets = torch.tensor([0, 4, 9])
+
+        def observation(value, tracking_task):
+            return critic_input(tracking_task, value, geo(value, clip), clip, frame, previous, geo.context[clip],
+                                "causal", offsets)
+
+        original = observation(state, task)
+        altered = task.reference.clone()
+        altered[1, 9, :3] += .02
+        altered[1, 9, 7] += .10
+        altered[1, 9, 52] += .10
+        altered[0, :, 55:58] += 10.
+        altered[0, :, 67:76] += 10.
+        altered[0, :, 134:] += 10.
+        proxy = SimpleNamespace(reference=altered, sim=task.sim, ref_wrist=task.ref_wrist,
+                                ref_wrist_rotation=task.ref_wrist_rotation)
+        changed = observation(state, proxy)
+        torch.testing.assert_close(original[0], changed[0], atol=0, rtol=0)
+        critic = Critic(original.shape[-1], hidden=(24,))
+        baseline, target = critic(original)[1], critic(changed)[1]
+        self.assertGreater(abs(float((baseline - target).detach())), 1e-5)
+        contrast, = torch.autograd.grad(baseline - target, state)
+        self.assertGreater(float(contrast[1].abs().sum()), 1e-5)
+        self.assertTrue(torch.isfinite(contrast).all())
+
+    def test_pressure_optimization_is_disjoint_and_balanced(self):
+        geo, clip = self.geometry, self.clip
+        state = self.task.reference[clip, 2]
+        features = geo(state, clip)
+        model = WujiWorldModel(features.features.shape[-1], tactile=True)
+        dynamics = torch.optim.Adam(model.dynamics.parameters(), lr=1e-3)
+        pressure = torch.optim.Adam(model.pressure.parameters(), lr=1e-3)
+        action = torch.zeros(2, 52)
+        target_command = state[..., :52]
+        token = model.step(state, features, target_command, action, action, geo.context[clip])
+        logits = model.touch_logits(token, geo(token, clip), target_command, action, action, geo.context[clip])
+        prediction = bounded_pressure(logits)
+        self.assertEqual(tuple(prediction.shape), (2, PRESSURE))
+        truth = torch.zeros_like(prediction)
+        truth[..., 0] = .75
+        valid = torch.ones(2, dtype=torch.bool)
+        loss = pressure_loss(logits, truth, valid)
+        before = model.pressure[-1].bias.detach().clone()
+        loss.backward()
+        self.assertTrue(all(p.grad is None for p in model.dynamics.parameters()))
+        torch.nn.utils.clip_grad_norm_(model.pressure.parameters(), 1.)
+        pressure.step()
+        self.assertGreater(float(model.pressure[-1].bias[0].detach() - before[0]), 0.)
+        self.assertGreater(float(model.pressure[-1].bias[PRESSURE].detach() - before[PRESSURE]), 0.)
+        self.assertFalse(dynamics.state)
+        dynamics.zero_grad()
+        pressure.zero_grad()
+        (token - state).square().sum().backward()
+        self.assertTrue(all(p.grad is None for p in model.pressure.parameters()))
+        self.assertTrue(any(p.grad is not None for p in model.dynamics.parameters()))
+        torch.testing.assert_close(loss, pressure_loss(logits.repeat(4, 1), truth.repeat(4, 1), valid.repeat(4)))
+
+    def test_privileged_norm_policy_average_and_exploration(self):
+        task, clip = self.task, self.clip
+        frame = torch.full_like(clip, 5)
+        state = task.reference[clip, frame]
+        history = hand_observation(state, state[..., :52], task.scale)[:, None].expand(-1, 10, -1)
+        live = WujiActor("phy", "window10", [32])
+        avg = WujiActor("phy", "window10", [32]).requires_grad_(False)
+        avg.load_state_dict(live.state_dict())
+        before = avg.action[-1].bias.detach().clone()
+        actor_inputs(live, task, self.geometry, state, clip, frame, history, None, "causal", update_privileged=True)
+        self.assertEqual(live.privileged_norm.count.item(), 2.)
+        self.assertEqual(avg.privileged_norm.count.item(), 0.)
+        with torch.no_grad():
+            live.action[-1].bias.add_(2.)
+        update_average(avg, live, .99)
+        torch.testing.assert_close(avg.action[-1].bias, before + .02)
+        torch.testing.assert_close(avg.privileged_norm.mean, live.privileged_norm.mean)
+        evaluation, _ = actor_inputs(avg, task, self.geometry, state, clip, frame, history, None, "causal")
+        self.assertEqual(avg.privileged_norm.count.item(), 2.)
+        torch.testing.assert_close(explore_action(evaluation, .05, .03), evaluation, atol=0, rtol=0)
+        base = torch.zeros(2, 52)
+        noise = explore_action(base, .05, 0., torch.Generator().manual_seed(19)).view(2, 2, 26)
+        self.assertEqual(noise[..., :6].abs().max().item(), 0.)
+        self.assertGreater(noise[..., 6:].abs().max().item(), 0.)
+        self.assertAlmostEqual(cosine_lr(.0002, .00005, 0, 100), .0002)
+        self.assertAlmostEqual(cosine_lr(.0002, .00005, 100, 100), .00005)
 
     def test_object_sdf_mask_and_wm_cache_forward_backward(self):
         task, clip = self.task, self.clip
@@ -163,7 +263,7 @@ class WujiGate(unittest.TestCase):
         args = (state, geo, state[:, :52], torch.zeros(2, 52), torch.zeros(2, 52), self.geometry.context[clip])
         x = wm.imagined_touch(*args)
         self.assertFalse(x.requires_grad)
-        self.assertLess(float(bounded_pressure(torch.tensor(100.))), 1.)
+        self.assertLess(float(bounded_pressure(torch.full((2 * PRESSURE,), 100.)).max()), 1.)
         valid = torch.ones(2, 10, dtype=torch.bool)
         history = torch.randn(2, 10, 156)
         touch = torch.zeros(2, 10, 240)
@@ -186,6 +286,27 @@ class WujiGate(unittest.TestCase):
 
 
 class PressureGate(unittest.TestCase):
+    def test_official_parallel_step_matches_serial(self):
+        root = args.manifest.parent
+        clips = json.loads(args.manifest.read_text())["clips"][:3]
+        for clip in clips:
+            clip["path"] = str(root / clip["path"])
+        with TemporaryDirectory() as directory:
+            manifest = Path(directory) / "subset.json"
+            manifest.write_text(json.dumps({"clips": clips}))
+            serial = EvaluationBatch(manifest, 1, "cuda:0", lanes=1, timing={}, tactile=True)
+            parallel = EvaluationBatch(manifest, 1, "cuda:0", lanes=3, timing={}, tactile=True)
+            openloop = OpenLoopPolicy()
+            openloop.bind(parallel, None)
+            self.assertEqual(torch.count_nonzero(openloop(None)).item(), 0)
+            for i in range(1, 10):
+                targets = parallel.ref_qpos[parallel.clip, i, :52]
+                serial.step(targets)
+                parallel.step(targets)
+                # Native contact reduction can reorder floating-point additions across CUDA streams.
+                for name, atol in (("qpos", 1e-4), ("qvel", 2e-3), ("touch", 5e-3), ("valid", 0.)):
+                    torch.testing.assert_close(getattr(parallel, name), getattr(serial, name), atol=atol, rtol=0.)
+
     def test_native_240_taxels_exclude_environment_contacts(self):
         import warp as wp
         from pressure import read_pressure

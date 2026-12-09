@@ -1,5 +1,8 @@
 """Use the fixed TacDFM simulation, task-object pressure, and MT evaluator."""
 
+from functools import partial
+import time
+
 import torch
 
 from dex_supermimic.rl.dex_supermimic.grasp_scene import GraspBatch
@@ -54,18 +57,28 @@ class PolicyHistory:
             self.memory, self.z = encoder.step(touch, self.memory, reset)
 
 
-def actor_inputs(actor, task, geometry, state, clip, frame, history, z, mode):
+def actor_inputs(actor, task, geometry, state, clip, frame, history, z, mode, *, update_privileged=False):
     goal = gather_hand_reference(task.reference, task.sim.lengths, clip, frame, mode)
     privileged = None
     if actor.mode == "phy":
         priv = geometry(state, clip, sdf=False)
         privileged = torch.cat((priv.object_local.flatten(-2), geometry.context[clip]), -1)
+        if update_privileged:
+            actor.privileged_norm.update(privileged)
     action = actor(history, goal, touch_latent=z, privileged=privileged)
     return action, goal
 
 
+def explore_action(action, noise, wrist_noise, generator=None):
+    if generator is None or max(noise, wrist_noise) == 0.:
+        return action
+    delta = torch.randn(action.shape, device=action.device, generator=generator).unflatten(-1, (2, 26))
+    delta = torch.cat((wrist_noise * delta[..., :6], noise * delta[..., 6:]), -1)
+    return (action + delta.flatten(-2)).clamp(-1., 1.)
+
+
 class Collector:
-    def __init__(self, manifest, worlds, actor, geometry_factory, ref_mode, lanes, seed):
+    def __init__(self, manifest, worlds, actor, geometry_factory, ref_mode, lanes, seed, action_noise, wrist_noise):
         self.sim = PressureBatch(manifest, worlds, "cuda:0", tactile=actor.mode == "tac")
         self.task = GraspTracking(self.sim)
         capture_safe_indices(self.task)
@@ -75,6 +88,8 @@ class Collector:
         self.physics = PhysicsReplay(self.sim, lanes, warmup=3)
         self.clip = self.sim.clip
         self.generator = torch.Generator(device=self.sim.device).manual_seed(seed)
+        self.noise_generator = torch.Generator(device=self.sim.device).manual_seed(seed + 1)
+        self.action_noise, self.wrist_noise = action_noise, wrist_noise
         self.frame = self.reset_frames()
         self.residual = torch.zeros_like(self.sim.target_low)
         self.previous = torch.zeros_like(self.residual)
@@ -98,7 +113,8 @@ class Collector:
         touch = sim.touch
         self.history.push(obs, touch, getattr(self, "reset", None))
         action, goal = actor_inputs(self.actor, task, self.geometry, state, clip, frame,
-                                    self.history.obs, self.history.z, self.mode)
+                                    self.history.obs, self.history.z, self.mode, update_privileged=True)
+        action = explore_action(action, self.action_noise, self.wrist_noise, self.noise_generator)
         target, residual = command(task, action, clip, frame, self.residual, self.mode)
         self.static_command.copy_(target)
         self.physics(self.static_command)
@@ -135,6 +151,7 @@ class Collector:
 class EvaluationPolicy:
     def __init__(self, actor, ref_mode, geometry_factory):
         self.actor = actor
+        self.tactile = actor.mode == "tac"
         self.mode = ref_mode
         self.geometry_factory = geometry_factory
 
@@ -158,14 +175,43 @@ class EvaluationPolicy:
         self.target = command
 
 
+class OpenLoopPolicy:
+    mode = "future10"
+    tactile = False
+
+    def bind(self, sim, task):
+        self.zero = torch.zeros_like(sim.qpos[:, :52])
+
+    def __call__(self, _):
+        return self.zero
+
+
+class EvaluationBatch(PressureBatch):
+    def __init__(self, manifest, worlds, device, *, lanes, timing, **kwargs):
+        started = time.perf_counter()
+        super().__init__(manifest, worlds, device, **kwargs)
+        if lanes > 1:
+            static_target = torch.empty_like(self.qpos[:, :52], memory_format=torch.contiguous_format)
+            replay = PhysicsReplay(self, lanes, warmup=0)
+
+            def step(target):
+                static_target.copy_(target)
+                replay(static_target)
+
+            self.step = step
+        timing["simulation_init_s"] = time.perf_counter() - started
+
+
 @torch.no_grad()
-def official_evaluation(policy, manifest, out):
+def official_evaluation(policy, manifest, out, lanes=8):
     # TacDFM's adapter leaves the native MT conditions and aggregation intact.
     # Its evaluation callback runs the base reward without keyframe pulses.
-    evaluate = evaluator(False, PressureBatch)
+    timing = {}
+    evaluate = evaluator(False, partial(EvaluationBatch, lanes=lanes, timing=timing))
     if policy.mode == "causal":
         class CausalTracking(GraspTracking):
             def target(self, action, frame, previous):
                 return command(self, action, self.sim.clip, frame, previous, "causal")
         evaluate.__globals__["GraspTracking"] = CausalTracking
-    evaluate(policy, manifest, "cuda:0", out, render=False, tactile=policy.actor.mode == "tac")
+    evaluate(policy, manifest, "cuda:0", out, render=False, tactile=policy.tactile)
+    return timing
