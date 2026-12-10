@@ -21,6 +21,7 @@ from blinkmimic.wuji.model import (
 from blinkmimic import networks
 from blinkmimic.networks import Critic, RunningNorm
 from blinkmimic.wuji.physics import Collector, EvaluationBatch, OpenLoopPolicy, actor_inputs, explore_action
+from blinkmimic.wuji.replay import WujiReplay
 from blinkmimic.wuji.train import Learner, Update, _gae, _wm_rollout, cosine_lr, critic_input, update_average
 
 
@@ -131,6 +132,22 @@ class WujiGate(WujiFixture, unittest.TestCase):
             torch.testing.assert_close(learner.pi_avg.state_dict()[key], previous, atol=0., rtol=0.)
         for key, previous in decoder_before.items():
             torch.testing.assert_close(learner.decoder.state_dict()[key], previous, atol=0., rtol=0.)
+
+    def test_replay_excludes_native_overflow_and_does_not_cross_reset(self):
+        replay = WujiReplay(8)
+        for step in range(8):
+            frame = torch.tensor([step, step])
+            signal = frame[:, None].float()
+            invalid = torch.tensor([step == 2, False])
+            replay.add(dict(s=signal, end=signal + 1, clip=torch.arange(2), frame=frame,
+                            action=signal, target=signal, previous=signal, cut=invalid, failure=invalid,
+                            next_touch=signal, native_valid=~invalid))
+        batch = replay.windows(64, 8, failure_frac=0.)
+        crashed = batch["clip"][:, 0] == 0
+        self.assertTrue(bool(crashed.any() and (~crashed).any()))
+        self.assertTrue(bool(batch["valid"][crashed, :2].all()))
+        self.assertFalse(bool(batch["valid"][crashed, 2:].any()))
+        self.assertTrue(bool(batch["valid"][~crashed].all()))
 
     def test_smooth_double_object_and_missing_slot_gradients(self):
         task, clip = self.task, self.clip

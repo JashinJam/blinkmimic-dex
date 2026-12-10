@@ -122,17 +122,23 @@ class Collector:
         self.physics(self.static_command)
         result = encode_state(sim.qpos, sim.qvel)
         contact = sim.touch
+        torch._assert_async(torch.isfinite(result).all() & torch.isfinite(sim.qpos).all(),
+                            "nonfinite native GRASP state")
+        native_valid = sim.valid
+        # A finite overflow represents an invalid solver step. End just that world and exclude its
+        # successor from world-model supervision. Its pre-step state is still a valid replay state.
+        result = torch.where(native_valid[:, None], result, state)
         successor = task.next_frame(clip, frame)
         ref_pos = task.reference[clip, successor, 52:58].unflatten(-1, (2, 3))
         pos = result[:, 52:58].unflatten(-1, (2, 3))
         drift = (pos - ref_pos).norm(dim=-1).masked_fill(~sim.object_mask[clip], 0.).amax(-1)
-        failed = drift > .20
-        torch._assert_async(sim.valid.all(), "invalid native GRASP step or constraint overflow")
+        failed = (drift > .20) | ~native_valid
         cut = (successor >= sim.lengths[clip] - 1) | failed
         transition = dict(s=state, end=result, clip=clip, frame=frame, action=action, target=target,
                           previous=self.previous, older=self.older, residual=self.residual,
-                          failure=failed, cut=cut, history=self.history.obs)
+                          failure=failed, cut=cut, history=self.history.obs, native_valid=native_valid)
         if contact is not None:
+            contact = torch.where(native_valid[:, None], contact, 0.)
             torch._assert_async(torch.isfinite(contact).all(), "nonfinite native pressure")
             transition.update(touch=self.history.pressure, next_touch=contact, valid=self.history.valid)
             if self.actor.pressure.mode == "streaming":

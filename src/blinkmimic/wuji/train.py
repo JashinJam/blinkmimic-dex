@@ -342,7 +342,7 @@ def _device_time(call):
     return output, 1000 * (time.perf_counter() - t0)
 
 
-def diagnostic_row(world, policy, timing, iteration, sim_steps, lr, actor_active):
+def diagnostic_row(world, policy, timing, iteration, sim_steps, lr, actor_active, native_overflow):
     loss, pressure_error, errors, *tactile = (x.detach().cpu().tolist() for x in world)
     actor_loss, rec_loss, value_loss, imagined_reward, max_target, clip_frac = (
         (float(x) for x in policy) if policy is not None else (0.,) * 6
@@ -355,7 +355,7 @@ def diagnostic_row(world, policy, timing, iteration, sim_steps, lr, actor_active
                critic_max_target=max_target, critic_clip_frac=clip_frac, lr=lr,
                wm_pos1_mm=errors[0]/c1, wm_pos8_mm=errors[1]/c8, wm_rot1_deg=errors[2]/c1,
                wm_rot8_deg=errors[3]/c8, wm_slots1=errors[4], wm_slots8=errors[5],
-               collect_ms=collect_ms, wm_ms=wm_ms, pi_ms=pi_ms, nonfinite=0)
+               collect_ms=collect_ms, wm_ms=wm_ms, pi_ms=pi_ms, native_overflow=native_overflow, nonfinite=0)
     for step, counts in zip((1, 8), tactile):
         tp, fp, fn, ae, nz, zeros = counts
         row.update({f"tac_f1_{step}": 2 * tp / max(2 * tp + fp + fn, 1),
@@ -514,7 +514,12 @@ def main():
             critic_active = i > args.wm_only_iters
             actor_active = i > actor_start
             critic_only = critic_active and not actor_active
-            _, collect_ms = _device_time(lambda: replay.add(collector.step(update_actor_norm=not critic_only)))
+            def collect():
+                transition = collector.step(update_actor_norm=not critic_only)
+                replay.add(transition)
+                return (~transition["native_valid"]).sum()
+
+            overflow, collect_ms = _device_time(collect)
 
             def wm_updates():
                 totals = None
@@ -533,7 +538,7 @@ def main():
             if policy is None:
                 update_average(learner.pi_avg, actor, 0.)
             steps = collector.sim.num_envs * (args.warmup_steps + i)
-            row = diagnostic_row(world, policy, (collect_ms, wm_ms, pi_ms), i, steps, lr, actor_active)
+            row = diagnostic_row(world, policy, (collect_ms, wm_ms, pi_ms), i, steps, lr, actor_active, int(overflow))
             if not metrics:
                 writer = csv.DictWriter(log, fieldnames=list(row))
                 writer.writeheader()

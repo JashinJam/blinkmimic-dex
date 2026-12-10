@@ -45,6 +45,8 @@ class WujiReplay:
         values = {key: d[key][index, env[:, None]] for key in keys}
         alive = (~values["cut"][:, :-1]).cumprod(-1).bool()
         values["valid"] = torch.cat((torch.ones_like(alive[:, :1]), alive), -1)
+        if "native_valid" in d:
+            values["valid"] &= d["native_valid"][index, env[:, None]]
         return values
 
     def starts(self, batch, lengths, horizon):
@@ -54,5 +56,7 @@ class WujiReplay:
         row = self.rows(torch.randint(self.size, (4 * batch,), device=device))
         clip, frame = d["clip"][row, env], d["frame"][row, env]
         safe = frame + horizon < lengths[clip]
+        if "native_valid" in d:
+            safe &= d["native_valid"][row, env]
         order = (~safe).to(torch.uint8).argsort(stable=True)[:batch]
         return {key: value[row[order], env[order]] for key, value in d.items()}
