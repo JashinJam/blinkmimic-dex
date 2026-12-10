@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Thin dispatch for the authorized, bounded Wuji 3tasks smoke on s4.
+# Thin dispatch for a bounded Wuji 3tasks run on s4.
 set -euo pipefail
 
 image=blinkmimic:wuji-tacdfm-mw317
@@ -9,8 +9,68 @@ donor=/home/zycheng/projects/blink_probe_scaling_20261120
 ssh_args=(-o BatchMode=yes -o StrictHostKeyChecking=yes -o ForwardAgent=no -o ConnectTimeout=8)
 ssh_command="ssh ${ssh_args[*]}"
 
+parse_run_options() {
+    local -A defaults=(
+        [actor_mode]=tac [ref_mode]=future10 [gru_mode]=window10
+        [worlds_per_clip]=16 [buffer]=512 [wm_batch]=512 [wm_batches]=6 [pi_batch]=256
+        [wm_only_iters]=3 [critic_epochs]=5 [pi_ema]=0.99 [amp]=bf16 [iterations]=10 [eval_interval]=10 [seed]=0
+    )
+    local -a options=(actor_mode ref_mode gru_mode worlds_per_clip physics_lanes warmup_steps
+        buffer wm_batch wm_batches pi_batch wm_only_iters critic_epochs pi_ema action_noise wrist_action_noise
+        lr lr_end lr_decay_iters amp iterations eval_interval eval_physics_lanes seed)
+    local flag key value graph=1
+    timeout_s=9000
+    while (($#)); do
+        flag=$1
+        shift
+        case "$flag" in
+            --cuda_graph) graph=1; continue;;
+            --no_cuda_graph) graph=0; continue;;
+        esac
+        if [[ $flag != --* || $# -eq 0 || $1 == --* ]]; then
+            printf 'Expected a value for %s\n' "$flag" >&2
+            return 2
+        fi
+        value=$1
+        shift
+        key=${flag#--}
+        case "$key" in
+            timeout_s)
+                if [[ ! $value =~ ^[1-9][0-9]{0,3}$ ]] || (( value > 9000 )); then
+                    printf -- '--timeout_s must be between 1 and 9000\n' >&2
+                    return 2
+                fi
+                timeout_s=$value
+                ;;
+            actor_mode|ref_mode|gru_mode|amp) defaults[$key]=$value;;
+            worlds_per_clip|physics_lanes|warmup_steps|buffer|wm_batch|wm_batches|pi_batch|wm_only_iters|critic_epochs|pi_ema|action_noise|wrist_action_noise|lr|lr_end|lr_decay_iters|iterations|eval_interval|eval_physics_lanes|seed)
+                if [[ ! $value =~ ^[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$ ]]; then
+                    printf 'Invalid numeric value for %s\n' "$flag" >&2
+                    return 2
+                fi
+                defaults[$key]=$value
+                ;;
+            *) printf 'Unsupported training option %s\n' "$flag" >&2; return 2;;
+        esac
+    done
+    if [[ ! ${defaults[actor_mode]} =~ ^(phy|tac|none)$ ||
+          ! ${defaults[ref_mode]} =~ ^(future10|causal)$ ||
+          ! ${defaults[gru_mode]} =~ ^(window10|streaming)$ ||
+          ! ${defaults[amp]} =~ ^(bf16|none)$ ]]; then
+        printf 'Invalid actor, reference, GRU or AMP mode\n' >&2
+        return 2
+    fi
+    train_args=()
+    for key in "${options[@]}"; do
+        if [[ -v "defaults[$key]" ]]; then train_args+=("--$key" "${defaults[$key]}"); fi
+    done
+    if ((graph)); then train_args+=(--cuda_graph); fi
+}
+
 worker() {
     local work=$1 uuid=$2 expected_id=$3
+    shift 3
+    parse_run_options "$@"
     [[ $work == "$remote_root/"* && ${work#"$remote_root/"} =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$ ]]
     local name="blinkmimic-wuji-$(basename "$work" | tr '[:upper:]+' '[:lower:]-')"
     cd "$work"
@@ -39,8 +99,7 @@ worker() {
         --mount "type=bind,src=$work/output,dst=/results"
         --entrypoint /opt/wuji-venv/bin/python "$expected_id"
         -u -m blinkmimic.wuji.train --manifest /grasp/train_3tasks.json --atlas /atlas --output /results
-        --actor_mode tac --worlds_per_clip 16 --buffer 512 --wm_batch 512 --wm_batches 6 --pi_batch 256
-        --wm_only_iters 3 --critic_epochs 5 --pi_ema 0.99 --amp bf16 --cuda_graph --iterations 10 --eval_interval 10)
+        "${train_args[@]}")
     local monitor="" supervisor="" rc=0
     stop_own() {
         if [[ -n $monitor ]]; then kill "$monitor" 2>/dev/null || true; wait "$monitor" 2>/dev/null || true; fi
@@ -49,11 +108,12 @@ worker() {
     trap stop_own EXIT
     trap 'exit 143' HUP INT TERM
     printf '%q ' "${launch[@]}" > output/command.sh
+    printf '%s\n' "$timeout_s" > output/timeout_s.txt
     date -Iseconds > output/start.txt
     nvidia-smi -i "$uuid" --query-gpu=timestamp,memory.used,utilization.gpu --format=csv,noheader,nounits \
         -lms 500 > output/gpu.csv 9>&- &
     monitor=$!
-    timeout --signal=TERM --kill-after=12 2700 "${launch[@]}" > output/run.log 2>&1 9>&- &
+    timeout --signal=TERM --kill-after=12 "$timeout_s" "${launch[@]}" > output/run.log 2>&1 9>&- &
     supervisor=$!
     printf '%s\n' "$supervisor" > output/supervisor.pid
     while kill -0 "$supervisor" 2>/dev/null; do
@@ -97,8 +157,8 @@ worker() {
 
 if [[ ${1:-} == --worker ]]; then shift; worker "$@"; exit; fi
 
-if [[ $# != 5 ]]; then
-    echo "Usage: $0 OUTPUT_DIR STAGE0_DIR TACDFM_CHECKOUT GPU_UUID RUN_ID" >&2
+if [[ $# -lt 5 ]]; then
+    echo "Usage: $0 OUTPUT_DIR STAGE0_DIR TACDFM_CHECKOUT GPU_UUID RUN_ID [--timeout_s SECONDS] [training options]" >&2
     exit 2
 fi
 output=$(realpath -m "$1")
@@ -106,6 +166,10 @@ stage=$(realpath "$2")
 ref=$(realpath "$3")
 uuid=$4
 run_id=$5
+shift 5
+parse_run_options "$@"
+printf -v worker_options ' %q' "$@"
+if (($# == 0)); then worker_options=; fi
 [[ $run_id =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$ && $uuid =~ ^GPU-[a-f0-9-]{36}$ ]]
 repo=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 test -z "$(git -C "$repo" status --porcelain)"
@@ -144,7 +208,7 @@ sed '/  train_3tasks\.json$/d' "$stage/logs/grasp_input.sha256" | connect \
     "cd '$work/inputs' && sha256sum --check --quiet -"
 
 rc=0
-connect "bash '$work/source/repo/tools/dispatch_s4_wuji.sh' --worker '$work' '$uuid' '$image_id'" || rc=$?
+connect "bash '$work/source/repo/tools/dispatch_s4_wuji.sh' --worker '$work' '$uuid' '$image_id'$worker_options" || rc=$?
 rsync -a -e "$ssh_command" "$node:$work/output/" "$output/"
 if [[ -f $output/payload.sha256 ]]; then
     (cd "$output" && sha256sum --check --quiet payload.sha256)
