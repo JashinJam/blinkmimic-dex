@@ -12,17 +12,21 @@ import torch
 
 from dex_supermimic.rl.dex_supermimic.grasp_scene import _load_clip
 from dex_supermimic.rl.dex_supermimic.grasp_task import GraspTracking
+from task_support import capture_safe_indices
 from blinkmimic.wuji.geometry import WujiGeometry, load_atlas, masked_geometry
 from blinkmimic.wuji.model import (
     PRESSURE, REWARD_SCALE, ContactDecoder, PressureEncoder, WujiActor, WujiWorldModel, bounded_pressure, command,
     gather_hand_reference, hand_observation, pressure_loss, smooth_reward,
 )
-from blinkmimic.networks import Critic
-from blinkmimic.wuji.physics import EvaluationBatch, OpenLoopPolicy, actor_inputs, explore_action
-from blinkmimic.wuji.train import _gae, _wm_rollout, cosine_lr, critic_input, update_average
+from blinkmimic import networks
+from blinkmimic.networks import Critic, RunningNorm
+from blinkmimic.wuji.physics import Collector, EvaluationBatch, OpenLoopPolicy, actor_inputs, explore_action
+from blinkmimic.wuji.train import Learner, Update, _gae, _wm_rollout, cosine_lr, critic_input, update_average
 
 
-class WujiGate(unittest.TestCase):
+class WujiFixture:
+    device = "cpu"
+
     @classmethod
     def setUpClass(cls):
         torch.manual_seed(2)
@@ -39,14 +43,94 @@ class WujiGate(unittest.TestCase):
             pos.append(q[:40])
             vel.append(v[:40])
         mask = [[bool(row[f"object_{side}"]) for side in ("right", "left")] for row in selected]
-        sim = SimpleNamespace(models=models, device="cpu", ref_qpos=torch.tensor(np.stack(pos)),
-                              ref_qvel=torch.tensor(np.stack(vel)), object_mask=torch.tensor(mask),
-                              lengths=torch.tensor([40, 40]),
-                              clip_target_low=torch.full((2, 52), -1e4), clip_target_high=torch.full((2, 52), 1e4))
+        device = cls.device
+        sim = SimpleNamespace(models=models, device=device, ref_qpos=torch.tensor(np.stack(pos), device=device),
+                              ref_qvel=torch.tensor(np.stack(vel), device=device), object_mask=torch.tensor(mask, device=device),
+                              lengths=torch.tensor([40, 40], device=device),
+                              clip_target_low=torch.full((2, 52), -1e4, device=device),
+                              clip_target_high=torch.full((2, 52), 1e4, device=device))
         cls.task = GraspTracking(sim)
-        atlas, slots = load_atlas(file, args.atlas, "cpu")
+        if device == "cuda:0":
+            capture_safe_indices(cls.task)
+        atlas, slots = load_atlas(file, args.atlas, device)
         cls.geometry = WujiGeometry(cls.task, atlas, slots[list(indices)])
-        cls.clip = torch.arange(2)
+        cls.clip = torch.arange(2, device=device)
+
+    def learner(self, *, graph=False):
+        device = self.device
+        clip = self.clip
+        frame = torch.full_like(clip, 2)
+        zero_action = torch.zeros(2, 52, device=device)
+        state = self.task.reference[clip, frame]
+        proprio = hand_observation(state, state[..., :52], self.task.scale)
+        actor = WujiActor("tac", "window10", [32]).to(device)
+        collector = SimpleNamespace(task=self.task, geometry=self.geometry, clip=clip, frame=frame, previous=zero_action)
+        cfg = SimpleNamespace(cuda_graph=graph, lr=.0002, wm_pressure_lr_scale=4., pi_lr_mult=.5, critic_lr_mult=.5,
+                              critic_epochs=5, pi_ema=.995, ref_mode="future10", tactile_aux_weight=.5)
+        starts = dict(s=state, clip=clip, frame=frame, previous=zero_action, older=zero_action,
+                      residual=zero_action, history=proprio[:, None].expand(-1, 10, -1),
+                      touch=torch.ones(2, 10, PRESSURE, device=device) * .1,
+                      valid=torch.ones(2, 10, dtype=torch.bool, device=device))
+        return Learner(actor, collector, cfg), starts
+
+
+class WujiGate(WujiFixture, unittest.TestCase):
+    def test_zero_frame_anchor_and_uniform_remainder(self):
+        clip = torch.arange(100_000) % 3
+        fake = SimpleNamespace(sim=SimpleNamespace(lengths=torch.tensor([108, 208, 8])),
+                               clip=clip, generator=torch.Generator().manual_seed(51))
+        frames = Collector.reset_frames(fake)
+        for i, upper in enumerate((100, 200)):
+            sample = frames[clip == i]
+            self.assertTrue(bool(((sample >= 0) & (sample < upper)).all()))
+            zero_share = float((sample == 0).float().mean())
+            self.assertAlmostEqual(zero_share, .20 + .80 / upper, delta=.008)
+            positive = sample[sample > 0]
+            self.assertAlmostEqual(float(positive.float().mean()), upper / 2, delta=1.2)
+        self.assertEqual(frames[clip == 2].count_nonzero().item(), 0)
+
+    def test_reconstruction_masks_sides_and_keeps_single_object_or(self):
+        decoder = ContactDecoder(torch.zeros(2, 19), torch.ones(2, 19))
+        with torch.no_grad():
+            for param in decoder.parameters():
+                param.zero_()
+        # Dual right, dual left, single right with left-hand contact, single left with right-hand contact,
+        # dual with contact only at an invalid frame, and dual with two valid sides across the window.
+        mask = torch.tensor([[1, 1], [1, 1], [1, 0], [0, 1], [1, 1], [1, 1]], dtype=torch.bool)
+        touch = torch.zeros(6, 10, PRESSURE)
+        touch[0, -1, 119] = touch[1, -1, 120] = 1.
+        touch[2, -1, 120] = touch[3, -1, 119] = 1.
+        touch[4, 0, 1] = touch[5, -2, 1] = touch[5, -1, 120] = 1.
+        valid = torch.ones(6, 10, dtype=torch.bool)
+        valid[4, 0] = False
+        target = torch.ones(6, 2, 19, requires_grad=True)
+        loss = decoder.loss(torch.zeros(6, 256), torch.zeros(6, 10, 156), target, touch, valid, mask)
+        gradient, = torch.autograd.grad(loss, target)
+        want = torch.tensor([[1, 0], [0, 1], [1, 0], [0, 1], [0, 0], [1, 1]], dtype=torch.bool)
+        torch.testing.assert_close(gradient.abs().sum(-1).gt(0), want)
+        torch.testing.assert_close(loss, torch.tensor(1.))
+
+    def test_critic_warmup_freezes_actor_and_decoder_and_mirrors_average(self):
+        learner, starts = self.learner()
+        actor_before = {name: param.clone() for name, param in learner.actor.state_dict().items()}
+        decoder_before = {name: param.clone() for name, param in learner.decoder.state_dict().items()}
+        wm_before = [param.detach().clone() for param in learner.wm.parameters()]
+        critic_before = [param.detach().clone() for param in learner.critic.parameters()]
+        with torch.no_grad():
+            learner.pi_avg.action[-1].bias.add_(1.)
+        loss, rec, value, *_ = learner.update_policy(starts, update_actor=False)
+        self.assertEqual(loss.item(), 0.)
+        self.assertEqual(rec.item(), 0.)
+        self.assertGreater(value.item(), 0.)
+        self.assertFalse(learner.actor_opt.state)
+        self.assertTrue(any(not torch.equal(p, before) for p, before in zip(learner.critic.parameters(), critic_before)))
+        self.assertEqual({int(state["step"]) for state in learner.critic_opt.state.values()}, {5})
+        self.assertTrue(all(torch.equal(p, before) for p, before in zip(learner.wm.parameters(), wm_before)))
+        for key, previous in actor_before.items():
+            torch.testing.assert_close(learner.actor.state_dict()[key], previous, atol=0., rtol=0.)
+            torch.testing.assert_close(learner.pi_avg.state_dict()[key], previous, atol=0., rtol=0.)
+        for key, previous in decoder_before.items():
+            torch.testing.assert_close(learner.decoder.state_dict()[key], previous, atol=0., rtol=0.)
 
     def test_smooth_double_object_and_missing_slot_gradients(self):
         task, clip = self.task, self.clip
@@ -283,6 +367,59 @@ class WujiGate(unittest.TestCase):
         self.assertTrue(all(p.grad is None for p in wm.pressure.parameters()))
         self.assertTrue(any(p.grad is not None and bool(p.grad.abs().sum()) for p in model.pressure.parameters()))
         self.assertTrue(any(p.grad is not None and bool(p.grad.abs().sum()) for p in d.parameters()))
+
+
+class LearnerGraphGate(WujiFixture, unittest.TestCase):
+    device = "cuda:0"
+
+    def test_captured_adam_replays_with_independent_cosine_learning_rates(self):
+        learner, _ = self.learner(graph=True)
+        optimizers = (learner.wm_opt, learner.wm_pressure_opt, learner.actor_opt, learner.critic_opt)
+        groups = [opt.param_groups[0] for opt in optimizers]
+        rates = [group["lr"] for group in groups]
+        self.assertTrue(all(rate.ndim == 0 and rate.is_cuda for rate in rates))
+        self.assertEqual(len({rate.data_ptr() for rate in rates}), 4)
+        params = [group["params"][-1] for group in groups]
+        for param in params:
+            with torch.no_grad():
+                param.zero_()
+            param.grad = torch.ones_like(param)
+
+        def step(_):
+            for optimizer in optimizers:
+                optimizer.step()
+            return tuple(param.detach().clone() for param in params)
+
+        update = Update(step, True)
+        for _ in range(4):
+            initial = update({})
+        self.assertIsNotNone(update.graph.graph)
+
+        end_lr = cosine_lr(.0002, .00005, 5000, 5000)
+        learner.set_lr(end_lr)
+        after = update({})
+        for group, rate, original, changed, multiplier in zip(groups, rates, initial, after, (1., 4., .5, .5)):
+            self.assertIs(group["lr"], rate)
+            torch.testing.assert_close(original - changed, torch.full_like(original, end_lr * multiplier),
+                                       rtol=.002, atol=1e-7)
+
+    def test_critic_warmup_transitions_to_real_bf16_policy_graph(self):
+        old_amp, old_sync = networks.AMP_DTYPE, RunningNorm.no_sync
+        self.addCleanup(setattr, networks, "AMP_DTYPE", old_amp)
+        self.addCleanup(setattr, RunningNorm, "no_sync", old_sync)
+        networks.AMP_DTYPE = torch.bfloat16
+        RunningNorm.no_sync = True
+        learner, starts = self.learner(graph=True)
+        learner.update_policy(starts, update_actor=False)
+        self.assertEqual(learner.pi_update.graph.calls, 0)
+        self.assertFalse(learner.actor_opt.state)
+        for _ in range(4):
+            result = learner.update_policy(starts, update_actor=True)
+        torch.cuda.synchronize()
+        self.assertIsNotNone(learner.pi_update.graph.graph)
+        self.assertTrue(all(torch.isfinite(value) for value in result))
+        self.assertEqual({int(state["step"]) for state in learner.actor_opt.state.values()}, {4})
+        self.assertEqual({int(state["step"]) for state in learner.critic_opt.state.values()}, {25})
 
 
 class PressureGate(unittest.TestCase):

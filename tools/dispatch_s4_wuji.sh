@@ -13,10 +13,12 @@ parse_run_options() {
     local -A defaults=(
         [actor_mode]=tac [ref_mode]=future10 [gru_mode]=window10
         [worlds_per_clip]=16 [buffer]=512 [wm_batch]=512 [wm_batches]=6 [pi_batch]=256
-        [wm_only_iters]=3 [critic_epochs]=5 [pi_ema]=0.99 [amp]=bf16 [iterations]=10 [eval_interval]=10 [seed]=0
+        [wm_only_iters]=3 [critic_warmup_iters]=0 [critic_epochs]=5 [pi_lr_mult]=1 [critic_lr_mult]=1
+        [pi_ema]=0.99 [amp]=bf16 [iterations]=10 [eval_interval]=10 [seed]=0
     )
     local -a options=(actor_mode ref_mode gru_mode worlds_per_clip physics_lanes warmup_steps
-        buffer wm_batch wm_batches pi_batch wm_only_iters critic_epochs pi_ema action_noise wrist_action_noise
+        buffer wm_batch wm_batches pi_batch wm_only_iters critic_warmup_iters critic_epochs pi_lr_mult critic_lr_mult
+        pi_ema action_noise wrist_action_noise
         lr lr_end lr_decay_iters amp iterations eval_interval eval_physics_lanes seed)
     local flag key value graph=1
     timeout_s=9000
@@ -43,7 +45,7 @@ parse_run_options() {
                 timeout_s=$value
                 ;;
             actor_mode|ref_mode|gru_mode|amp) defaults[$key]=$value;;
-            worlds_per_clip|physics_lanes|warmup_steps|buffer|wm_batch|wm_batches|pi_batch|wm_only_iters|critic_epochs|pi_ema|action_noise|wrist_action_noise|lr|lr_end|lr_decay_iters|iterations|eval_interval|eval_physics_lanes|seed)
+            worlds_per_clip|physics_lanes|warmup_steps|buffer|wm_batch|wm_batches|pi_batch|wm_only_iters|critic_warmup_iters|critic_epochs|pi_lr_mult|critic_lr_mult|pi_ema|action_noise|wrist_action_noise|lr|lr_end|lr_decay_iters|iterations|eval_interval|eval_physics_lanes|seed)
                 if [[ ! $value =~ ^[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$ ]]; then
                     printf 'Invalid numeric value for %s\n' "$flag" >&2
                     return 2

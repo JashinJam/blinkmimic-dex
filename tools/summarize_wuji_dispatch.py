@@ -31,13 +31,14 @@ def summarize(output):
         raise ValueError("Incorrect scene coverage")
     if not (output / "last.pt").stat().st_size:
         raise ValueError("Missing final checkpoint")
+    actor_start = args["wm_only_iters"] + args.get("critic_warmup_iters", 0)
     expected_graphs = args["cuda_graph"] * (
-        int(iterations * args["wm_batches"] > 3) + int(iterations - args["wm_only_iters"] > 3)
+        int(iterations * args["wm_batches"] > 3) + int(iterations - actor_start > 3)
     )
     if (output / "run.log").read_text().count("cuda_graph: captured <lambda>") != expected_graphs:
         raise ValueError("Expected independent world-model and policy graph capture")
 
-    stable = [r for r in rows if r["iteration"] > args["wm_only_iters"] + 4] or rows
+    stable = [r for r in rows if r["iteration"] > actor_start + 4] or rows
     means = {key: mean(r[key] for r in stable) for key in ("collect_ms", "wm_ms", "pi_ms")}
     update_s = sum(means.values()) / 1000.
     with (output / "gpu.csv").open(newline="") as stream:

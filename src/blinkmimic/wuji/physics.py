@@ -103,17 +103,19 @@ class Collector:
 
     def reset_frames(self):
         choices = (self.sim.lengths[self.clip] - 8).clamp_min(1)
-        return (torch.rand(choices.shape, generator=self.generator, device=choices.device) * choices).long()
+        random_frame = (torch.rand(choices.shape, generator=self.generator, device=choices.device) * choices).long()
+        anchor = torch.rand(choices.shape, generator=self.generator, device=choices.device) < .20
+        return torch.where(anchor, 0, random_frame)
 
     @torch.no_grad()
-    def step(self):
+    def step(self, *, update_actor_norm=True):
         sim, task, clip, frame = self.sim, self.task, self.clip, self.frame
         state = encode_state(sim.qpos, sim.qvel)
         obs = hand_observation(state, self.target, task.scale)
         touch = sim.touch
         self.history.push(obs, touch, getattr(self, "reset", None))
         action, goal = actor_inputs(self.actor, task, self.geometry, state, clip, frame,
-                                    self.history.obs, self.history.z, self.mode, update_privileged=True)
+                                    self.history.obs, self.history.z, self.mode, update_privileged=update_actor_norm)
         action = explore_action(action, self.action_noise, self.wrist_noise, self.noise_generator)
         target, residual = command(task, action, clip, frame, self.residual, self.mode)
         self.static_command.copy_(target)
@@ -143,8 +145,9 @@ class Collector:
         sim.reset(qpos, qvel, cut)
         self.target = torch.where(cut[:, None], qpos[:, :52], target)
         self.reset = cut
-        self.actor.obs_norm.update(obs)
-        self.actor.goal_norm.update(goal)
+        if update_actor_norm:
+            self.actor.obs_norm.update(obs)
+            self.actor.goal_norm.update(goal)
         return transition
 
 

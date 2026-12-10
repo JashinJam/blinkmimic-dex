@@ -157,8 +157,9 @@ class ContactDecoder(nn.Module):
         self.register_buffer("target_scale", scale)
 
     def loss(self, z, history, target, touch, valid, object_mask):
-        contact = ((touch > 0).any(-1) & valid).any(-1)
-        supervision = contact[:, None] & object_mask
+        side_contact = (touch.unflatten(-1, (2, PRESSURE // 2)).gt(0).any(-1) & valid[..., None]).any(-2)
+        any_contact = side_contact.any(-1, keepdim=True)
+        supervision = object_mask & torch.where(object_mask.all(-1, keepdim=True), side_contact, any_contact)
         proprio = run_mlp(self.proprio, history.flatten(-2))
         prediction = run_mlp(self.decoder, torch.cat((z, proprio), -1)).unflatten(-1, (2, 19))
         err = (prediction - (target - self.target_mean) / self.target_scale).square().mean(-1)
