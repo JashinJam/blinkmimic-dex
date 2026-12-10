@@ -76,7 +76,50 @@ def _build(path):
     return build_body_asset(m, m.jnt_bodyid[free[0]], geoms, m.geom(name).id)
 
 
-def build_body_asset(m, root, geoms, probe):
+def _surface_candidates(m, geom):
+    kind, size = m.geom_type[geom], m.geom_size[geom]
+    if kind == mujoco.mjtGeom.mjGEOM_MESH:
+        mesh = m.geom_dataid[geom]
+        start, face = m.mesh_vertadr[mesh], m.mesh_faceadr[mesh]
+        verts = m.mesh_vert[start:start + m.mesh_vertnum[mesh]]
+        triangles = verts[m.mesh_face[face:face + m.mesh_facenum[mesh]]]
+        return np.concatenate((verts, triangles.mean(1), ((triangles + np.roll(triangles, 1, axis=1)) * .5).reshape(-1, 3)))
+    if kind == mujoco.mjtGeom.mjGEOM_BOX:
+        grid = np.stack(np.meshgrid(*([[-1., 0., 1.]] * 3), indexing="ij"), -1).reshape(-1, 3)
+        return grid[np.abs(grid).max(-1) == 1] * size
+    if kind == mujoco.mjtGeom.mjGEOM_CYLINDER:
+        theta = np.arange(48) * (2 * np.pi / 48)
+        ring = size[0] * np.stack((np.cos(theta), np.sin(theta)), -1)
+        return np.concatenate([np.column_stack((ring, np.full(len(ring), z))) for z in (-size[1], 0., size[1])])
+    i = np.arange(128)
+    z = 1 - 2 * (i + .5) / len(i)
+    theta = np.pi * (3 - np.sqrt(5.)) * i
+    radius = np.sqrt(1 - z**2)
+    unit = np.stack((radius * np.cos(theta), radius * np.sin(theta), z), -1)
+    if kind == mujoco.mjtGeom.mjGEOM_ELLIPSOID:
+        return unit * size
+    sphere = unit * size[0]
+    if kind == mujoco.mjtGeom.mjGEOM_CAPSULE:
+        sphere[:, 2] += np.sign(z) * size[1]
+    return sphere
+
+
+def _surface_fps(m, d, geoms, root_p, root_R, count):
+    surface = np.concatenate([
+        (_surface_candidates(m, geom) @ d.geom_xmat[geom].reshape(3, 3).T + d.geom_xpos[geom] - root_p) @ root_R
+        for geom in geoms
+    ])
+    distance = ((surface - surface.mean(0))**2).sum(-1)
+    chosen = []
+    for _ in range(count):
+        point = surface[distance.argmax()]
+        chosen.append(point)
+        distance = ((surface - point)**2).sum(-1) if len(chosen) == 1 else np.minimum(
+            distance, ((surface - point)**2).sum(-1))
+    return np.stack(chosen)
+
+
+def build_body_asset(m, root, geoms, probe, *, surface_points=0):
     """Build one rigid body's atlas entry from an already compiled scene."""
     if not geoms:
         raise ValueError(f"Missing collision geometry for body {m.body(root).name}")
@@ -125,8 +168,10 @@ def build_body_asset(m, root, geoms, probe):
     diagonal = (R**2 @ m.body_inertia[bodies, :, None]).squeeze(-1)
     diagonal += mass[:, None] * ((offset**2).sum(-1, keepdims=True) - offset**2)
     props = np.concatenate(([mass.sum()], diagonal.sum(0), hi - lo))
-    return {key: torch.tensor(value, dtype=torch.float32) for key, value in
-            dict(grid=np.concatenate((distance[None], normals)), lower=lower, upper=upper, props=props).items()}
+    values = dict(grid=np.concatenate((distance[None], normals)), lower=lower, upper=upper, props=props)
+    if surface_points:
+        values["surface"] = _surface_fps(m, d, geoms, root_p, root_R, surface_points)
+    return {key: torch.tensor(value, dtype=torch.float32) for key, value in values.items()}
 
 
 def _load_asset(path, cache_dir):
@@ -158,6 +203,8 @@ class ObjectSDF(torch.nn.Module):
         self.num_objects = len(assets)
         for key in ("lower", "upper", "props"):
             self.register_buffer(key, torch.stack([asset[key] for asset in assets]).to(device))
+        if "surface" in assets[0]:
+            self.register_buffer("surface", torch.stack([asset["surface"] for asset in assets]).to(device))
         grid = torch.stack([asset["grid"] for asset in assets])
         padded = torch.cat((grid[:, :, :1], grid, grid[:, :, -1:]), dim=2)
         packed_grid = padded.transpose(0, 1).reshape(1, 4, -1, GRID_SIZE, GRID_SIZE)

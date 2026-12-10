@@ -19,7 +19,7 @@ from blinkmimic import networks
 from blinkmimic.networks import Critic, RunningNorm
 from blinkmimic.objective import actor_objective
 from blinkmimic.rotations import mat_to_6d, mm3, mv3
-from .geometry import WujiGeometry, load_atlas
+from .geometry import LEGACY_PRIVILEGED_DIM, PRIVILEGED_DIM, WujiGeometry, load_atlas, object_pair_state, privileged_features
 from .model import (
     ACTOR_HIDDEN, ContactDecoder, WujiActor, WujiWorldModel, command, gather_hand_reference, hand_observation,
     pressure_counts, pressure_loss, reference_indices, smooth_reward,
@@ -27,21 +27,22 @@ from .model import (
 from .physics import Collector, EvaluationPolicy, OpenLoopPolicy, official_evaluation
 from .replay import WujiReplay
 
-HORIZON = 24
 WINDOW = 8
 GAMMA = .99
 LAMBDA = .95
 BOOT_GRAD_SCALE = .2
 PI_CLIP_VALUE = .1
+TASK_NAMES = ("rearrange", "cap_the_pen", "stir")
+TASK_FIELDS = ("rearrange", "pen_cap", "stir")
 
 
-def _wm_rollout(model, geometry, sample, reuse=True):
+def _wm_rollout(model, geometry, sample, reuse=True, initial=None):
     state = sample["s"][:, 0]
     clip = sample["clip"][:, 0]
     context = geometry.context[clip]
     predictions, touch = [], []
     # A sampled window stays in the world's assigned scene even after a reset.
-    features = geometry(state, clip) if reuse else None
+    features = (geometry(state, clip) if initial is None else initial) if reuse else None
     for j in range(WINDOW):
         if not reuse:
             features = geometry(state, clip)
@@ -89,10 +90,6 @@ def masked_mean(x, mask):
     return (x * mask).sum() / mask.sum().clamp_min(1)
 
 
-def _privileged(geometry, clip, model):
-    return torch.cat((geometry.object_local.flatten(-2), model.context[clip]), -1)
-
-
 def critic_input(task, state, geometry, clip, frame, previous, context, ref_mode, offsets):
     hand, pos, rot, velocity = unpack(state)
     reference = task.reference[clip, frame]
@@ -108,6 +105,9 @@ def critic_input(task, state, geometry, clip, frame, previous, context, ref_mode
     object_angle = mat_to_6d(mm3(object_frame, rot - target_rot))
     object_velocity = (velocity - target_velocity)[..., 52:].unflatten(-1, (2, 6))
     object_error = torch.cat((object_position, object_angle, object_velocity), -1).masked_fill(~mask, 0.)
+    ref_pair = object_pair_state(target_pos, target_rot, target_velocity[..., 52:].unflatten(-1, (2, 6)),
+                                 mask.squeeze(-1))
+    pair_error = geometry.object_pair - ref_pair
     indices = reference_indices(task.sim.lengths, clip, frame, ref_mode, offsets)
     goals = task.reference[clip[..., None], indices]
     goal_hand, goal_pos, goal_rot, goal_velocity = unpack(goals)
@@ -115,7 +115,7 @@ def critic_input(task, state, geometry, clip, frame, previous, context, ref_mode
                              goal_velocity[..., 52:].unflatten(-1, (2, 6))), -1)
     goal_object = goal_object.masked_fill(~mask[..., None, :, :], 0.)
     goals = torch.cat((goal_hand, goal_velocity[..., :52], goal_object.flatten(-2)), -1)
-    tracking = (hand_error, wrist_position, wrist_angle, object_error, goals)
+    tracking = (hand_error, wrist_position, wrist_angle, object_error, pair_error, goals)
     return torch.cat((geometry.features, previous, context, *(term.flatten(-2) for term in tracking)), -1)
 
 
@@ -149,6 +149,10 @@ class Learner:
         state = self.task.reference[clip, frame]
         features = self.geometry(state, clip)
         self.critic_offsets = torch.tensor([0, 4, 9], device=device)
+        task_index = {name: i for i, name in enumerate(TASK_NAMES)}
+        self.clip_task = torch.tensor([task_index.get(c.get("source_expert"), -1) for c in self.task.sim.clips],
+                                      device=device)
+        self.task_indices = torch.arange(len(TASK_NAMES), device=device)
         self.wm = WujiWorldModel(features.features.shape[-1], actor.mode == "tac").to(device)
         critic_width = self._critic_input(state, features, clip, frame, collector.previous[:1]).shape[-1]
         self.critic = Critic(critic_width, hidden=(512, 256, 128)).to(device)
@@ -187,10 +191,11 @@ class Learner:
         initial = sample["s"][:, 0]
         clip = sample["clip"][:, 0]
         with torch.no_grad():
+            initial_features = self.geometry(initial, clip)
             self.wm.norm.update(self.wm.inputs(
-                initial, self.geometry(initial, clip), sample["target"][:, 0],
+                initial, initial_features, sample["target"][:, 0],
                 sample["action"][:, 0], sample["previous"][:, 0], self.geometry.context[clip]))
-        prediction, pressure = _wm_rollout(self.wm, self.geometry, sample)
+        prediction, pressure = _wm_rollout(self.wm, self.geometry, sample, initial=initial_features)
         truth, valid = sample["end"], sample["valid"]
         mask = self.geometry.mask[sample["clip"]]
         state_loss = self.wm.state_loss(prediction, truth, mask)
@@ -221,7 +226,12 @@ class Learner:
                 (rot[:, t] * mask[:, t] * valid[:, t, None]).sum()
                 for t in (0, WINDOW - 1)
             ] + [(mask[:, t] & valid[:, t, None]).sum() for t in (0, WINDOW - 1)]
-            out = [loss.detach(), pressure_error.detach(), torch.stack(metrics)]
+            valid8 = mask[:, -1] & valid[:, -1, None]
+            task8 = self.clip_task[sample["clip"][:, -1], None] == self.task_indices
+            selected = valid8[..., None] & task8[:, None]
+            by_task = torch.stack(((pos[:, -1, :, None] * selected).sum((0, 1)),
+                                   (rot[:, -1, :, None] * selected).sum((0, 1)), selected.sum((0, 1))))
+            out = [loss.detach(), pressure_error.detach(), torch.stack(metrics), by_task]
             for t in (0, WINDOW - 1):
                 if pressure is not None:
                     out.append(pressure_counts(pressure[:, t], sample["next_touch"][:, t], valid[:, t]))
@@ -247,10 +257,10 @@ class Learner:
                                           self.geometry.mask[clip])
             modality_mask = torch.rand_like(z[:, :1]) < .15
         rewards, dones, values = [], [], []
-        for _ in range(HORIZON):
+        for _ in range(self.args.horizon):
             conditions = {}
             if self.actor.mode == "phy":
-                conditions["privileged"] = _privileged(features, clip, self.geometry)
+                conditions["privileged"] = privileged_features(features, context)
             elif self.actor.mode == "tac":
                 conditions["touch_latent"] = z.masked_fill(modality_mask, 0.)
             goal = gather_hand_reference(self.task.reference, self.task.sim.lengths, clip, frame, self.args.ref_mode)
@@ -313,7 +323,8 @@ class Learner:
             self.critic_opt.step()
             critic_losses.append(critic_loss.detach())
         self.target_critic.update_target(self.critic)
-        return loss.detach(), recon.detach(), torch.stack(critic_losses).mean(), objective.detach().mean(), max_target, clip_frac
+        return (loss.detach(), recon.detach(), torch.stack(critic_losses).mean(), objective.detach().mean(),
+                max_target, clip_frac, reward.detach().mean())
 
 
 class Update:
@@ -342,10 +353,32 @@ def _device_time(call):
     return output, 1000 * (time.perf_counter() - t0)
 
 
-def diagnostic_row(world, policy, timing, iteration, sim_steps, lr, actor_active, native_overflow, native_nonfinite):
-    loss, pressure_error, errors, *tactile = (x.detach().cpu().tolist() for x in world)
-    actor_loss, rec_loss, value_loss, imagined_reward, max_target, clip_frac = (
-        (float(x) for x in policy) if policy is not None else (0.,) * 6
+@torch.no_grad()
+def collect_transitions(collector, replay, count, update_actor_norm):
+    totals, failures = [], []
+    task = collector.task
+    for _ in range(count):
+        transition = collector.step(update_actor_norm=update_actor_norm)
+        bad_state = transition.pop("native_nonfinite")
+        clip, frame = transition["clip"], transition["frame"]
+        result = transition["end"]
+        valid = transition["native_valid"]
+        successor = task.next_frame(clip, frame)
+        reward, _, _ = smooth_reward(task, result, clip, successor, transition["action"], transition["previous"],
+                                     transition["older"], collector.geometry(result, clip, sdf=False))
+        torch._assert_async(torch.isfinite(reward).all(), "nonfinite Wuji real reward")
+        totals.append(torch.stack(((~valid & ~bad_state).sum(), bad_state.sum(),
+                                   reward.masked_fill(~valid, 0.).sum(), valid.sum())))
+        failures.append((bad_state, clip, frame))
+        replay.add(transition)
+    return torch.stack(totals).sum(0), failures
+
+
+def diagnostic_row(world, policy, timing, iteration, sim_steps, lr, actor_active,
+                   native_overflow, native_nonfinite, real_reward):
+    loss, pressure_error, errors, by_task, *tactile = (x.detach().cpu().tolist() for x in world)
+    actor_loss, rec_loss, value_loss, imagined_reward, max_target, clip_frac, imag_step = (
+        (float(x) for x in policy) if policy is not None else (0.,) * 7
     )
     c1, c8 = max(errors[4], 1), max(errors[5], 1)
     collect_ms, wm_ms, pi_ms = timing
@@ -353,10 +386,17 @@ def diagnostic_row(world, policy, timing, iteration, sim_steps, lr, actor_active
                recon_loss=rec_loss, critic_loss=value_loss, imagined_return=imagined_reward,
                policy_active=int(actor_active), critic_active=int(policy is not None),
                critic_max_target=max_target, critic_clip_frac=clip_frac, lr=lr,
+               real_step_reward=real_reward, imag_step_reward=imag_step,
+               imag_gap=(imag_step - real_reward) if policy is not None else 0.,
+               imag_available=int(policy is not None),
                wm_pos1_mm=errors[0]/c1, wm_pos8_mm=errors[1]/c8, wm_rot1_deg=errors[2]/c1,
                wm_rot8_deg=errors[3]/c8, wm_slots1=errors[4], wm_slots8=errors[5],
                collect_ms=collect_ms, wm_ms=wm_ms, pi_ms=pi_ms, native_overflow=native_overflow,
                native_nonfinite=native_nonfinite, nonfinite=0)
+    for index, task in enumerate(TASK_FIELDS):
+        n = by_task[2][index]
+        row.update({f"wm_pos8_{task}": by_task[0][index] / max(n, 1),
+                    f"wm_rot8_{task}": by_task[1][index] / max(n, 1), f"wm_slots8_{task}": n})
     for step, counts in zip((1, 8), tactile):
         tp, fp, fn, ae, nz, zeros = counts
         row.update({f"tac_f1_{step}": 2 * tp / max(2 * tp + fp + fn, 1),
@@ -399,7 +439,7 @@ def evaluate_policy(policy, args, output):
     return dict(**timing, eval_s=time.perf_counter() - started, passed=count["passed"], total=count["total"])
 
 
-def arguments():
+def arguments(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--manifest", type=Path, required=True)
     p.add_argument("--atlas", type=Path, required=True)
@@ -416,6 +456,8 @@ def arguments():
     p.add_argument("--wm_batch", type=int, default=64)
     p.add_argument("--wm_batches", type=int, default=2)
     p.add_argument("--pi_batch", type=int, default=32)
+    p.add_argument("--horizon", type=int, choices=(12, 16, 24), default=16)
+    p.add_argument("--collect_steps", type=int, choices=(1, 2, 3, 4), default=1)
     p.add_argument("--lr", type=float, default=2e-4)
     p.add_argument("--lr_end", type=float, default=5e-5)
     p.add_argument("--lr_decay_iters", type=int, default=5000)
@@ -430,6 +472,7 @@ def arguments():
     p.add_argument("--amp", choices=("none", "bf16"), default="bf16")
     p.add_argument("--eval_interval", type=int, default=500, help="0 disables in-training MT")
     p.add_argument("--eval_physics_lanes", type=int, default=8, help="1 replays native scenes on one stream")
+    p.add_argument("--record_pressure", action="store_true", help="save native taxels during tactile checkpoint evaluation")
     p.add_argument("--tactile_aux_weight", type=float, default=.5)
     p.add_argument("--wm_pressure_lr_scale", type=float, default=4.)
     p.add_argument("--seed", type=int, default=0)
@@ -437,7 +480,9 @@ def arguments():
     modes = p.add_mutually_exclusive_group()
     modes.add_argument("--evaluate", type=Path, help="independently reload the averaged checkpoint policy and run MT")
     modes.add_argument("--eval_openloop", action="store_true", help="native zero-residual reference replay")
-    args = p.parse_args()
+    args = p.parse_args(argv)
+    if args.record_pressure and (args.evaluate is None or args.actor_mode != "tac"):
+        p.error("--record_pressure requires --evaluate with --actor_mode tac")
     if args.buffer < args.warmup_steps or args.warmup_steps < WINDOW:
         p.error("Replay must hold at least one full world-model window and warmup")
     if min(args.iterations, args.critic_epochs, args.lr_decay_iters, args.eval_physics_lanes,
@@ -459,7 +504,7 @@ def main():
     RunningNorm.no_sync = True
     networks.AMP_DTYPE = torch.bfloat16 if args.amp == "bf16" else None
     metadata = dict(actor_mode=args.actor_mode, ref_mode=args.ref_mode, gru_mode=args.gru_mode,
-                    actor_hidden=args.actor_hidden,
+                    actor_hidden=args.actor_hidden, actor_privileged_dim=PRIVILEGED_DIM if args.actor_mode == "phy" else 0,
                     manifest_sha256=hashlib.sha256(args.manifest.read_bytes()).hexdigest())
     phase_start = time.perf_counter()
     if args.eval_openloop:
@@ -470,11 +515,17 @@ def main():
     if args.evaluate:
         ck = torch.load(args.evaluate, map_location="cpu", weights_only=True)
         legacy = "actor_hidden" not in ck["metadata"]
-        expected = {key: val for key, val in metadata.items() if key != "actor_hidden" or not legacy}
+        expected = metadata.copy()
+        privileged_dim = expected["actor_privileged_dim"]
+        if "actor_privileged_dim" not in ck["metadata"]:
+            expected.pop("actor_privileged_dim")
+            privileged_dim = LEGACY_PRIVILEGED_DIM
+        if legacy:
+            expected.pop("actor_hidden")
         if ck["metadata"] != expected:
             raise ValueError("Wuji evaluation mode or manifest differs from checkpoint")
         width = [512, 256] if legacy else args.actor_hidden
-        actor = WujiActor(args.actor_mode, args.gru_mode, width).to("cuda:0")
+        actor = WujiActor(args.actor_mode, args.gru_mode, width, privileged_dim=privileged_dim).to("cuda:0")
         weights = ck["actor"] if legacy else ck["pi_avg"]
         if legacy and actor.privileged_norm is not None:
             # Old privileged policies passed all 40 values through unchanged.
@@ -483,7 +534,8 @@ def main():
         iteration = ck["iteration"]
         del ck
         actor.eval()
-        policy = EvaluationPolicy(actor, args.ref_mode, lambda task: WujiGeometry(task, None, None))
+        policy = EvaluationPolicy(actor, args.ref_mode, lambda task: WujiGeometry(task, None, None),
+                                  record_pressure=args.record_pressure)
         result = evaluate_policy(policy, args, args.output)
         result.update(checkpoint_iteration=iteration, policy="live_legacy" if legacy else "pi_avg")
         write_json(args.output / "reload.json", result)
@@ -515,23 +567,20 @@ def main():
             critic_active = i > args.wm_only_iters
             actor_active = i > actor_start
             critic_only = critic_active and not actor_active
-            def collect():
-                transition = collector.step(update_actor_norm=not critic_only)
-                bad_state = transition.pop("native_nonfinite")
-                replay.add(transition)
-                overflow = ~transition["native_valid"] & ~bad_state
-                return torch.stack((overflow.sum(), bad_state.sum())), bad_state, transition["clip"], transition["frame"]
-
-            native, collect_ms = _device_time(collect)
-            counts, bad_state, clip_ids, frames = native
-            overflow, bad_count = counts.tolist()
+            native, collect_ms = _device_time(lambda: collect_transitions(
+                collector, replay, args.collect_steps, update_actor_norm=not critic_only))
+            counts, failures = native
+            overflow, bad_count, real_sum, valid_count = counts.tolist()
+            overflow, bad_count = int(overflow), int(bad_count)
             if bad_count:
-                indices = bad_state.nonzero().flatten()
-                affected = list(zip(indices.tolist(), clip_ids[indices].tolist(), frames[indices].tolist(), strict=True))
-                print(json.dumps(dict(iteration=i, native_nonfinite_worlds=[
-                    dict(world=world, task=collector.sim.clips[clip]["task"], frame=frame)
-                    for world, clip, frame in affected
-                ])), flush=True)
+                affected = []
+                for offset, (bad_state, clip_ids, frames) in enumerate(failures):
+                    indices = bad_state.nonzero().flatten()
+                    for world, clip, frame in zip(indices.tolist(), clip_ids[indices].tolist(),
+                                                  frames[indices].tolist(), strict=True):
+                        affected.append(dict(collect_step=offset, world=world,
+                                             task=collector.sim.clips[clip]["task"], frame=frame))
+                print(json.dumps(dict(iteration=i, native_nonfinite_worlds=affected)), flush=True)
 
             def wm_updates():
                 totals = None
@@ -543,14 +592,15 @@ def main():
             world, wm_ms = _device_time(wm_updates)
 
             def update_policy():
-                starts = replay.starts(args.pi_batch, collector.sim.lengths, HORIZON)
+                starts = replay.starts(args.pi_batch, collector.sim.lengths, args.horizon)
                 return learner.update_policy(starts, actor_active)
 
             policy, pi_ms = _device_time(update_policy) if critic_active else (None, 0.)
             if policy is None:
                 update_average(learner.pi_avg, actor, 0.)
-            steps = collector.sim.num_envs * (args.warmup_steps + i)
-            row = diagnostic_row(world, policy, (collect_ms, wm_ms, pi_ms), i, steps, lr, actor_active, overflow, bad_count)
+            steps = collector.sim.num_envs * (args.warmup_steps + args.collect_steps * i)
+            row = diagnostic_row(world, policy, (collect_ms, wm_ms, pi_ms), i, steps, lr, actor_active,
+                                 overflow, bad_count, real_sum / max(valid_count, 1.))
             if not metrics:
                 writer = csv.DictWriter(log, fieldnames=list(row))
                 writer.writeheader()

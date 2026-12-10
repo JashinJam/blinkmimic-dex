@@ -11,6 +11,7 @@ from grasp_graph import PhysicsReplay
 from pressure import FingerPressure
 from task_support import capture_safe_indices, capture_safe_sim, evaluator
 
+from .geometry import LEGACY_PRIVILEGED_DIM, privileged_features
 from .model import HISTORY, PRESSURE, command, gather_hand_reference, hand_observation
 
 
@@ -62,7 +63,7 @@ def actor_inputs(actor, task, geometry, state, clip, frame, history, z, mode, *,
     privileged = None
     if actor.mode == "phy":
         priv = geometry(state, clip, sdf=False)
-        privileged = torch.cat((priv.object_local.flatten(-2), geometry.context[clip]), -1)
+        privileged = privileged_features(priv, geometry.context[clip], legacy=actor.privileged_dim == LEGACY_PRIVILEGED_DIM)
         if update_privileged:
             actor.privileged_norm.update(privileged)
     action = actor(history, goal, touch_latent=z, privileged=privileged)
@@ -167,11 +168,12 @@ class Collector:
 
 
 class EvaluationPolicy:
-    def __init__(self, actor, ref_mode, geometry_factory):
+    def __init__(self, actor, ref_mode, geometry_factory, *, record_pressure=False):
         self.actor = actor
         self.tactile = actor.mode == "tac"
         self.mode = ref_mode
         self.geometry_factory = geometry_factory
+        self.pressure_log = [] if record_pressure else None
 
     def bind(self, sim, task):
         self.sim, self.task = sim, task
@@ -183,7 +185,10 @@ class EvaluationPolicy:
 
     def __call__(self, _):
         state = encode_state(self.sim.qpos, self.sim.qvel)
-        self.history.push(hand_observation(state, self.target, self.task.scale), self.sim.touch)
+        touch = self.sim.touch
+        if self.pressure_log is not None:
+            self.pressure_log.append(touch)
+        self.history.push(hand_observation(state, self.target, self.task.scale), touch)
         output, _ = actor_inputs(self.actor, self.task, self.geometry, state, self.sim.clip, self.frame,
                                  self.history.obs, self.history.z, self.mode)
         self.frame = self.task.next_frame(self.sim.clip, self.frame)
@@ -232,4 +237,7 @@ def official_evaluation(policy, manifest, out, lanes=8):
                 return command(self, action, self.sim.clip, frame, previous, "causal")
         evaluate.__globals__["GraspTracking"] = CausalTracking
     evaluate(policy, manifest, "cuda:0", out, render=False, tactile=policy.tactile)
+    if getattr(policy, "pressure_log", None) is not None:
+        # Include the observation at the final post-step pose.
+        torch.save(torch.stack([*policy.pressure_log, policy.sim.touch]).cpu(), out / "pressure.pt")
     return timing

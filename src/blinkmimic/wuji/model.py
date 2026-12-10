@@ -5,9 +5,10 @@ from torch import nn
 from torch.nn import functional as F
 
 from dex_supermimic.rl.dex_supermimic.grasp_task import ERROR_FLOOR, angle_between, difference, integrate, unpack
-from blinkmimic.mdp import wuji_object_rot_score
+from blinkmimic.mdp import wuji_object_rot_score as dual_scale_score
 from blinkmimic.networks import RunningNorm, mlp, run_mlp
 from blinkmimic.rotations import mv3
+from .geometry import PRIVILEGED_DIM
 
 HISTORY = 10
 HAND_STATE = 104
@@ -53,11 +54,11 @@ def smooth_reward(task, state, clip, frame, action, previous, previous_previous,
     mask = task.sim.object_mask[clip]
     position_sq = (pos - ref_pos).square().sum(-1)
     angle_sq = angle_between(rot, ref_rot).square()
-    object_score = .5 * (torch.exp(-position_sq / .03**2) + wuji_object_rot_score(angle_sq, .5235987756))
+    object_score = .5 * (dual_scale_score(position_sq, .03) + dual_scale_score(angle_sq, .5235987756))
     object_score = (object_score * mask).sum(-1) / mask.sum(-1).clamp_min(1)
     relative = task.relative(geometry.tips, geometry.keys, pos, rot, mask)
     relative_sq = (relative - task.ref_relative[clip, frame]).square().sum(-1)
-    relative_score = torch.exp(-relative_sq / .06**2).mean((-2, -1))
+    relative_score = dual_scale_score(relative_sq, .06).mean((-2, -1))
     wrist_sq = (geometry.wrist - task.ref_wrist[clip, frame]).square().sum(-1)
     wrist_angle_sq = angle_between(geometry.rotation, task.ref_wrist_rotation[clip, frame]).square()
     fingers_sq = (hand - teacher).unflatten(-1, (2, 26))[..., 6:].square().mean(-1)
@@ -120,15 +121,16 @@ class PressureEncoder(nn.Module):
 
 
 class WujiActor(nn.Module):
-    def __init__(self, mode, gru_mode, hidden=ACTOR_HIDDEN):
+    def __init__(self, mode, gru_mode, hidden=ACTOR_HIDDEN, *, privileged_dim=PRIVILEGED_DIM):
         super().__init__()
         self.mode = mode
         self.obs_norm = RunningNorm(PROPRIO)
         self.goal_norm = RunningNorm(HAND_STATE)
-        self.privileged_norm = RunningNorm(40) if mode == "phy" else None
+        self.privileged_dim = privileged_dim if mode == "phy" else 0
+        self.privileged_norm = RunningNorm(self.privileged_dim) if mode == "phy" else None
         self.goal_encoder = nn.Sequential(mlp(HISTORY * HAND_STATE, [2048, 1024, 512, 256], 32), nn.Tanh())
         self.pressure = PressureEncoder(gru_mode) if mode == "tac" else None
-        extra = {"phy": 40, "tac": 256, "none": 0}[mode]
+        extra = 256 if mode == "tac" else self.privileged_dim
         self.action = mlp(HISTORY * PROPRIO + 32 + extra, hidden, 52, act=nn.SiLU, layer_norm=True)
         with torch.no_grad():
             self.action[-1].weight.mul_(.01)

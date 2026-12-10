@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN" data-page="@mode@">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Wuji 3tasks · @title@</title>
+  <link rel="stylesheet" href="viewer.css">
+</head>
+<body>
+<header>
+  <a href="index.html">Wuji 3tasks</a>
+  <nav><a href="dataset_30.html">原始参考</a><a href="policy_compare_24.html">策略对照</a></nav>
+</header>
+<main>
+  <h1>@title@</h1>
+  <div class="controls">
+    <label>任务 <select id="task"><option value="">全部</option><option value="rearrange">rearrange</option><option value="cap_the_pen">pen-cap</option><option value="stir">stir</option></select></label>
+    <label>片段 <select id="clip"></select></label>
+    <label class="policy-only">策略 <select id="policy"><option value="open">零残差开环</option><option value="phy">BM-Phy</option><option value="tac">BM-Tac</option><option value="none">BM-None</option></select></label>
+    <label class="policy-only"><input type="checkbox" id="ghost" checked> 参考叠影</label>
+  </div>
+  <div class="workspace">
+    <section class="viewport">
+      <div class="screen">
+        <canvas id="scene" aria-label="Wuji 双手和物体的三维视图"></canvas>
+        <div class="scene-label"><span id="source"></span><span id="terminal" role="status" hidden></span></div>
+        <div class="camera"><button id="home" type="button">重置视角</button><span>拖动旋转 · 右键平移 · 滚轮缩放</span></div>
+      </div>
+      <div class="transport">
+        <button id="play" type="button">播放</button>
+        <button id="prev" type="button" aria-label="上一帧">−1</button>
+        <button id="next" type="button" aria-label="下一帧">+1</button>
+        <input type="range" id="frame" min="0" max="0" value="0" aria-label="帧号">
+        <label><select id="rate" aria-label="播放倍速"><option value=".25">0.25×</option><option value=".5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option></select></label>
+      </div>
+    </section>
+    <aside>
+      <h2>逐帧数据</h2>
+      <p id="time"></p>
+      <div id="metrics"></div>
+      <section id="tactile" hidden>
+        <h2>双手压力</h2>
+        <canvas id="heat" width="400" height="218" aria-label="240 个指部压力测点"></canvas>
+        <p>每行是一根手指的 16 个指尖与 8 个中段测点。色阶显示归一化法向压力。</p>
+      </section>
+    </aside>
+  </div>
+  <p id="error" role="alert" hidden></p>
+</main>
+<script src="clip_index.js"></script>
+<script src="meshes.js"></script>
+<script src="viewer.js"></script>
+</body>
+</html>

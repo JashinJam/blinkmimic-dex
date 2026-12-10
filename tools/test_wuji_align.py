@@ -13,16 +13,19 @@ import torch
 from dex_supermimic.rl.dex_supermimic.grasp_scene import _load_clip
 from dex_supermimic.rl.dex_supermimic.grasp_task import GraspTracking
 from task_support import capture_safe_indices
-from blinkmimic.wuji.geometry import WujiGeometry, load_atlas, masked_geometry
+from blinkmimic.wuji.geometry import PRIVILEGED_DIM, WujiGeometry, interaction_sdf, load_atlas, masked_geometry
 from blinkmimic.wuji.model import (
     PRESSURE, REWARD_SCALE, ContactDecoder, PressureEncoder, WujiActor, WujiWorldModel, bounded_pressure, command,
-    gather_hand_reference, hand_observation, pressure_loss, smooth_reward,
+    dual_scale_score, gather_hand_reference, hand_observation, pressure_loss, smooth_reward,
 )
 from blinkmimic import networks
 from blinkmimic.networks import Critic, RunningNorm
 from blinkmimic.wuji.physics import Collector, EvaluationBatch, OpenLoopPolicy, actor_inputs, explore_action, safe_successor
 from blinkmimic.wuji.replay import WujiReplay
-from blinkmimic.wuji.train import Learner, Update, _gae, _wm_rollout, cosine_lr, critic_input, update_average
+from blinkmimic.wuji.train import (
+    Learner, Update, _gae, _wm_rollout, arguments, collect_transitions, cosine_lr, critic_input, diagnostic_row,
+    update_average,
+)
 
 
 class WujiFixture:
@@ -45,7 +48,8 @@ class WujiFixture:
             vel.append(v[:40])
         mask = [[bool(row[f"object_{side}"]) for side in ("right", "left")] for row in selected]
         device = cls.device
-        sim = SimpleNamespace(models=models, device=device, ref_qpos=torch.tensor(np.stack(pos), device=device),
+        sim = SimpleNamespace(models=models, clips=selected, device=device,
+                              ref_qpos=torch.tensor(np.stack(pos), device=device),
                               ref_qvel=torch.tensor(np.stack(vel), device=device), object_mask=torch.tensor(mask, device=device),
                               lengths=torch.tensor([40, 40], device=device),
                               clip_target_low=torch.full((2, 52), -1e4, device=device),
@@ -67,7 +71,7 @@ class WujiFixture:
         actor = WujiActor("tac", "window10", [32]).to(device)
         collector = SimpleNamespace(task=self.task, geometry=self.geometry, clip=clip, frame=frame, previous=zero_action)
         cfg = SimpleNamespace(cuda_graph=graph, lr=.0002, wm_pressure_lr_scale=4., pi_lr_mult=.5, critic_lr_mult=.5,
-                              critic_epochs=5, pi_ema=.995, ref_mode="future10", tactile_aux_weight=.5)
+                              critic_epochs=5, pi_ema=.995, ref_mode="future10", tactile_aux_weight=.5, horizon=16)
         starts = dict(s=state, clip=clip, frame=frame, previous=zero_action, older=zero_action,
                       residual=zero_action, history=proprio[:, None].expand(-1, 10, -1),
                       touch=torch.ones(2, 10, PRESSURE, device=device) * .1,
@@ -76,6 +80,79 @@ class WujiFixture:
 
 
 class WujiGate(WujiFixture, unittest.TestCase):
+    def test_height_pair_and_cross_sdf_gradients(self):
+        geo, clip = self.geometry, self.clip
+        state = self.task.reference[clip, 2].clone()
+        base = geo(state, clip, sdf=False)
+        lifted = state.clone()
+        lifted[:, [2, 28, 54, 57]] += .07
+        changed = geo(lifted, clip, sdf=False)
+        torch.testing.assert_close(changed.heights - base.heights,
+                                   torch.tensor([[.07, .07, .07, 0.], [.07, .07, .07, .07]]))
+        self.assertEqual(base.object_pair[0].count_nonzero().item(), 0)
+        torch.testing.assert_close(changed.object_pair, base.object_pair)
+        separated = state.clone()
+        separated[1, 55] += .04
+        separated[1, 134] += .2
+        moved = geo(separated, clip, sdf=False)
+        self.assertGreater((moved.object_pair[1, :, :3] - base.object_pair[1, :, :3]).abs().sum().item(), .05)
+        self.assertGreater((moved.object_pair[1, :, 9:12] - base.object_pair[1, :, 9:12]).abs().sum().item(), .2)
+        self.assertEqual(geo.atlas.surface.shape[-2:], (16, 3))
+
+        points = torch.cat((base.tips, base.keys), -2).requires_grad_()
+        pos = state[:, 52:58].unflatten(-1, (2, 3)).requires_grad_()
+        rot = state[:, 58:76].unflatten(-1, (2, 3, 3))
+        own, cross, pair = interaction_sdf(geo.atlas, geo.slots[clip], points, pos, rot, geo.mask[clip]).split(
+            (160, 160, 128), -1)
+        original = masked_geometry(geo.atlas, geo.slots[clip], points, pos, rot, geo.mask[clip])
+        torch.testing.assert_close(own, original)
+        self.assertEqual(cross[0].count_nonzero().item() + pair[0].count_nonzero().item(), 0)
+        dp, = torch.autograd.grad(cross.square().sum(), points, retain_graph=True)
+        dm, = torch.autograd.grad(pair.square().sum(), pos)
+        for gradient in (dp, dm):
+            self.assertEqual(gradient[0].count_nonzero().item(), 0)
+            self.assertTrue(torch.isfinite(gradient).all())
+            self.assertTrue((gradient[1].abs().flatten(1).sum(-1) > 0).all())
+        self.assertEqual(WujiActor("phy", "window10", [32]).privileged_norm.mean.numel(), PRIVILEGED_DIM)
+
+    def test_position_tail_has_gradient_at_ten_cm(self):
+        error = torch.tensor([-.10, 0., .10], requires_grad=True)
+        score = dual_scale_score(error.square(), .03)
+        broad, = torch.autograd.grad(score.sum(), error)
+        narrow, = torch.autograd.grad(torch.exp(-error.square() / .03**2).sum(), error)
+        self.assertEqual(broad[1].item(), 0.)
+        self.assertAlmostEqual(score[1].item(), 1.)
+        self.assertGreater(-broad[2].item(), 100 * -narrow[2].item())
+        torch.testing.assert_close(broad[0], -broad[2])
+
+    def test_two_collections_and_sixteen_step_reward_diagnostic(self):
+        cfg = arguments(["--manifest", str(args.manifest), "--atlas", str(args.atlas), "--output", "/tmp/unused",
+                         "--horizon", "16", "--collect_steps", "2"])
+        learner, starts = self.learner()
+        learner.args.horizon = cfg.horizon
+        clip, frame, state = (starts[k] for k in ("clip", "frame", "s"))
+        task = self.task
+        action = torch.zeros_like(starts["previous"])
+        valid = torch.ones(2, dtype=torch.bool)
+        successor = task.reference[clip, task.next_frame(clip, frame)]
+        rows = [dict(clip=clip, frame=frame, end=successor, action=action, previous=action, older=action,
+                     native_valid=valid, native_nonfinite=~valid) for _ in range(cfg.collect_steps)]
+        collector = SimpleNamespace(task=task, geometry=self.geometry, step=lambda **kwargs: rows.pop())
+        replay = WujiReplay(4)
+        totals, _ = collect_transitions(collector, replay, cfg.collect_steps, True)
+        self.assertEqual(replay.size, 2)
+        torch.testing.assert_close(totals[:2], torch.zeros(2))
+        self.assertEqual(totals[3].item(), 4)
+        with torch.no_grad():
+            reward, _, _, _ = learner._imagine(starts, reconstruct=False)
+        self.assertEqual(reward.shape, (16, 2))
+        real = float(totals[2] / totals[3])
+        wm = (torch.zeros(()), torch.zeros(()), torch.zeros(6), torch.zeros(3, 3))
+        policy = (*[torch.zeros(())] * 6, reward.mean())
+        log = diagnostic_row(wm, policy, (0., 0., 0.), 1, 4, .0002, True, 0, 0, real)
+        self.assertTrue(np.isfinite(log["imag_gap"]))
+        self.assertAlmostEqual(log["imag_gap"], float(reward.mean()) - real)
+
     def test_zero_frame_anchor_and_uniform_remainder(self):
         clip = torch.arange(100_000) % 3
         fake = SimpleNamespace(sim=SimpleNamespace(lengths=torch.tensor([108, 208, 8])),
