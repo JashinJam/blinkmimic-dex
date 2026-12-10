@@ -342,7 +342,7 @@ def _device_time(call):
     return output, 1000 * (time.perf_counter() - t0)
 
 
-def diagnostic_row(world, policy, timing, iteration, sim_steps, lr, actor_active, native_overflow):
+def diagnostic_row(world, policy, timing, iteration, sim_steps, lr, actor_active, native_overflow, native_nonfinite):
     loss, pressure_error, errors, *tactile = (x.detach().cpu().tolist() for x in world)
     actor_loss, rec_loss, value_loss, imagined_reward, max_target, clip_frac = (
         (float(x) for x in policy) if policy is not None else (0.,) * 6
@@ -355,7 +355,8 @@ def diagnostic_row(world, policy, timing, iteration, sim_steps, lr, actor_active
                critic_max_target=max_target, critic_clip_frac=clip_frac, lr=lr,
                wm_pos1_mm=errors[0]/c1, wm_pos8_mm=errors[1]/c8, wm_rot1_deg=errors[2]/c1,
                wm_rot8_deg=errors[3]/c8, wm_slots1=errors[4], wm_slots8=errors[5],
-               collect_ms=collect_ms, wm_ms=wm_ms, pi_ms=pi_ms, native_overflow=native_overflow, nonfinite=0)
+               collect_ms=collect_ms, wm_ms=wm_ms, pi_ms=pi_ms, native_overflow=native_overflow,
+               native_nonfinite=native_nonfinite, nonfinite=0)
     for step, counts in zip((1, 8), tactile):
         tp, fp, fn, ae, nz, zeros = counts
         row.update({f"tac_f1_{step}": 2 * tp / max(2 * tp + fp + fn, 1),
@@ -516,10 +517,21 @@ def main():
             critic_only = critic_active and not actor_active
             def collect():
                 transition = collector.step(update_actor_norm=not critic_only)
+                bad_state = transition.pop("native_nonfinite")
                 replay.add(transition)
-                return (~transition["native_valid"]).sum()
+                overflow = ~transition["native_valid"] & ~bad_state
+                return torch.stack((overflow.sum(), bad_state.sum())), bad_state, transition["clip"], transition["frame"]
 
-            overflow, collect_ms = _device_time(collect)
+            native, collect_ms = _device_time(collect)
+            counts, bad_state, clip_ids, frames = native
+            overflow, bad_count = counts.tolist()
+            if bad_count:
+                indices = bad_state.nonzero().flatten()
+                affected = list(zip(indices.tolist(), clip_ids[indices].tolist(), frames[indices].tolist(), strict=True))
+                print(json.dumps(dict(iteration=i, native_nonfinite_worlds=[
+                    dict(world=world, task=collector.sim.clips[clip]["task"], frame=frame)
+                    for world, clip, frame in affected
+                ])), flush=True)
 
             def wm_updates():
                 totals = None
@@ -538,7 +550,7 @@ def main():
             if policy is None:
                 update_average(learner.pi_avg, actor, 0.)
             steps = collector.sim.num_envs * (args.warmup_steps + i)
-            row = diagnostic_row(world, policy, (collect_ms, wm_ms, pi_ms), i, steps, lr, actor_active, int(overflow))
+            row = diagnostic_row(world, policy, (collect_ms, wm_ms, pi_ms), i, steps, lr, actor_active, overflow, bad_count)
             if not metrics:
                 writer = csv.DictWriter(log, fieldnames=list(row))
                 writer.writeheader()

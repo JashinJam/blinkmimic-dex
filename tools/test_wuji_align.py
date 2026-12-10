@@ -20,7 +20,7 @@ from blinkmimic.wuji.model import (
 )
 from blinkmimic import networks
 from blinkmimic.networks import Critic, RunningNorm
-from blinkmimic.wuji.physics import Collector, EvaluationBatch, OpenLoopPolicy, actor_inputs, explore_action
+from blinkmimic.wuji.physics import Collector, EvaluationBatch, OpenLoopPolicy, actor_inputs, explore_action, safe_successor
 from blinkmimic.wuji.replay import WujiReplay
 from blinkmimic.wuji.train import Learner, Update, _gae, _wm_rollout, cosine_lr, critic_input, update_average
 
@@ -148,6 +148,21 @@ class WujiGate(WujiFixture, unittest.TestCase):
         self.assertTrue(bool(batch["valid"][crashed, :2].all()))
         self.assertFalse(bool(batch["valid"][crashed, 2:].any()))
         self.assertTrue(bool(batch["valid"][~crashed].all()))
+
+    def test_nonfinite_native_output_is_isolated_before_observation(self):
+        state = torch.zeros(3, 140)
+        actual = torch.ones(3, 140)
+        actual[1, -1] = float("nan")
+        qpos = torch.ones(3, 66)
+        raw_pressure = torch.ones(3, PRESSURE)
+        raw_pressure[1, 0] = float("inf")
+        clean, mask, bad, touch = safe_successor(state, actual, qpos, torch.tensor([True, False, False]), raw_pressure)
+        torch.testing.assert_close(mask, torch.tensor([True, False, False]))
+        torch.testing.assert_close(bad, torch.tensor([False, True, False]))
+        torch.testing.assert_close(clean[0], actual[0])
+        torch.testing.assert_close(clean[1:], state[1:])
+        torch.testing.assert_close(touch[0], raw_pressure[0])
+        self.assertEqual(touch[1:].count_nonzero().item(), 0)
 
     def test_smooth_double_object_and_missing_slot_gradients(self):
         task, clip = self.task, self.clip

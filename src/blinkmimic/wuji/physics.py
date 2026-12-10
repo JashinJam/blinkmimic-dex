@@ -77,6 +77,15 @@ def explore_action(action, noise, wrist_noise, generator=None):
     return (action + delta.flatten(-2)).clamp(-1., 1.)
 
 
+def safe_successor(state, result, qpos, native_valid, pressure):
+    """Isolate failed solver output before constructing any agent observation or target."""
+    finite = torch.isfinite(result).all(-1) & torch.isfinite(qpos).all(-1)
+    valid = native_valid & finite
+    clean = torch.where(valid[:, None], result, state)
+    touch = torch.where(valid[:, None], pressure, 0.) if pressure is not None else None
+    return clean, valid, ~finite, touch
+
+
 class Collector:
     def __init__(self, manifest, worlds, actor, geometry_factory, ref_mode, lanes, seed, action_noise, wrist_noise):
         self.sim = PressureBatch(manifest, worlds, "cuda:0", tactile=actor.mode == "tac")
@@ -113,21 +122,21 @@ class Collector:
         state = encode_state(sim.qpos, sim.qvel)
         obs = hand_observation(state, self.target, task.scale)
         touch = sim.touch
+        torch._assert_async(torch.isfinite(state).all() & torch.isfinite(obs).all(), "nonfinite Wuji collection observation")
+        if touch is not None:
+            torch._assert_async(torch.isfinite(touch).all(), "nonfinite Wuji collection pressure observation")
         self.history.push(obs, touch, getattr(self, "reset", None))
         action, goal = actor_inputs(self.actor, task, self.geometry, state, clip, frame,
                                     self.history.obs, self.history.z, self.mode, update_privileged=update_actor_norm)
         action = explore_action(action, self.action_noise, self.wrist_noise, self.noise_generator)
         target, residual = command(task, action, clip, frame, self.residual, self.mode)
+        torch._assert_async(torch.isfinite(target).all(), "nonfinite Wuji command")
         self.static_command.copy_(target)
         self.physics(self.static_command)
-        result = encode_state(sim.qpos, sim.qvel)
-        contact = sim.touch
-        torch._assert_async(torch.isfinite(result).all() & torch.isfinite(sim.qpos).all(),
-                            "nonfinite native GRASP state")
-        native_valid = sim.valid
-        # A finite overflow represents an invalid solver step. End just that world and exclude its
-        # successor from world-model supervision. Its pre-step state is still a valid replay state.
-        result = torch.where(native_valid[:, None], result, state)
+        actual_qpos = sim.qpos
+        result = encode_state(actual_qpos, sim.qvel)
+        result, native_valid, native_nonfinite, contact = safe_successor(state, result, actual_qpos, sim.valid, sim.touch)
+        torch._assert_async(native_valid.any(), "all Wuji worlds failed their native step")
         successor = task.next_frame(clip, frame)
         ref_pos = task.reference[clip, successor, 52:58].unflatten(-1, (2, 3))
         pos = result[:, 52:58].unflatten(-1, (2, 3))
@@ -136,9 +145,9 @@ class Collector:
         cut = (successor >= sim.lengths[clip] - 1) | failed
         transition = dict(s=state, end=result, clip=clip, frame=frame, action=action, target=target,
                           previous=self.previous, older=self.older, residual=self.residual,
-                          failure=failed, cut=cut, history=self.history.obs, native_valid=native_valid)
+                          failure=failed, cut=cut, history=self.history.obs, native_valid=native_valid,
+                          native_nonfinite=native_nonfinite)
         if contact is not None:
-            contact = torch.where(native_valid[:, None], contact, 0.)
             torch._assert_async(torch.isfinite(contact).all(), "nonfinite native pressure")
             transition.update(touch=self.history.pressure, next_touch=contact, valid=self.history.valid)
             if self.actor.pressure.mode == "streaming":
